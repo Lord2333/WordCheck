@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Local runtime data & SQLite databases
+*.db*
+data/
+
+# Superpowers workflow artifacts
+.superpowers/
