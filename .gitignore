@@ -17,3 +17,11 @@ data/
 
 # Superpowers workflow artifacts
 .superpowers/
+
+# Windows packaging & PyInstaller build outputs
+build/
+dist/
+packaging/windows/out/
+packaging/windows/stage/
+packaging/windows/file_version_info.txt
+*.spec.bak

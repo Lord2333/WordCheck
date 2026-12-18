@@ -25,7 +25,20 @@
 
 ## 快速开始
 
-### 方式 A：部署向导（推荐）
+### 方式 0：Windows 桌面版（安装版 & 免安装便携版，开箱即用）
+
+仓库已集成 GitHub Actions 自动构建工作流（`.github/workflows/build-windows.yml`），推送 `v*` 标签或在 GitHub Actions 手动触发后，会自动产出 **2 种功能版本 × 2 种分发形态 = 共 4 个** Windows 64 位分发包（启动后均为**系统托盘 + 自动打开浏览器**）：
+
+| 分发包命名 | 形态与特点 |
+| --- | --- |
+| `WordCheck-<版本>-win64-standard-setup.exe` | **标准离线版 · 安装版**：标准安装向导（支持无管理员权限），不含本地 ONNX 谐音模型，数据存于 `%LOCALAPPDATA%\WordCheck\data` |
+| `WordCheck-<版本>-win64-standard-portable.zip` | **标准离线版 · 免安装便携版**：解压后双击 `WordCheck.exe` 直接运行，所有运行产生的文件均保存在 exe 根目录 `data\` 下 |
+| `WordCheck-<版本>-win64-full-csc-setup.exe` | **完整离线版（含 CSC 模型）· 安装版**：额外内置 CPU 版 ONNX Runtime 与 INT8 量化 `MacBERT4CSC` 权重，纯离线即启用 Layer 1.5 神经谐音引擎 |
+| `WordCheck-<版本>-win64-full-csc-portable.zip` | **完整离线版（含 CSC 模型）· 免安装便携版**：内置 `MacBERT4CSC` 模型的免安装绿色版，解压即用且数据与临时缓存全部保存在 exe 根目录 `data\` 下 |
+
+> 便携版内置 `portable.flag` 标记文件，完整支持 U 盘随身携带；安装版之间覆盖升级或切换版本均无损保留审校历史与词库。详见 [docs/USAGE.md](docs/USAGE.md#10-windows-桌面安装包与免安装便携版构建与使用)。
+
+### 方式 A：部署向导（源码部署推荐）
 
 内置纯标准库脚本 `scripts/deploy_setup.py`，可按需自由选择是否安装 LibreOffice 与离线 CSC 模型：
 
@@ -70,9 +83,14 @@ WordCheck/
 ├── pyproject.toml         # Python 依赖、可选 [csc] 依赖与 report-workbench CLI 入口
 ├── backend/               # FastAPI 后端服务、多层审校引擎、文档解析回写与自动化测试
 ├── frontend/              # React 19 + TypeScript + Vite 三模式工作台前端与单测
+├── packaging/
+│   └── windows/           # Windows 托盘应用图标、PyInstaller 规格与 Inno Setup 6 双版本安装脚本
 ├── scripts/
+│   ├── build_windows.ps1  # Windows 本机/CI 一键构建脚本（标准版 & 完整离线版）
 │   ├── deploy_setup.py    # 交互式/非交互式部署向导（可选 LibreOffice & 离线 CSC）
 │   └── prepare_csc_model.py # MacBERT4CSC ONNX 模型在线导出与离线 SHA-256 校验脚本
+├── .github/workflows/
+│   └── build-windows.yml  # GitHub Actions 自动构建并发布 Windows 双版本安装包工作流
 └── docs/
     └── USAGE.md           # 完整使用手册（离线模型准备、CLI/环境变量、反代与排查）
 ```

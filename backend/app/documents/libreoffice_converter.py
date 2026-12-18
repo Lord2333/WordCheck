@@ -11,6 +11,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SUPPORTED_VECTOR_EXTS: frozenset[str] = frozenset({".emf", ".wmf"})
@@ -30,6 +31,15 @@ class LibreOfficeUnavailableError(RuntimeError):
 
 class LibreOfficeConversionError(RuntimeError):
     """Raised when LibreOffice fails, times out, or produces no valid PDF output."""
+
+
+def _windows_subprocess_kwargs() -> dict[str, Any]:
+    """Prevent flashing console windows when spawning soffice from Windows GUI/tray apps."""
+    if sys.platform == "win32":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            return {"creationflags": create_no_window}
+    return {}
 
 
 def _kill_process_group(pid: int | None, fallback_kill: Callable[[], None]) -> None:
@@ -166,6 +176,7 @@ class LibreOfficeConverter:
                 errors="replace",
                 timeout=self._probe_timeout_sec,
                 check=False,
+                **_windows_subprocess_kwargs(),
             )
         except (OSError, subprocess.SubprocessError):
             return
@@ -249,6 +260,7 @@ class LibreOfficeConverter:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                         start_new_session=(os.name == "posix"),
+                        **_windows_subprocess_kwargs(),
                     )
                 except OSError as exc:
                     raise LibreOfficeConversionError(
@@ -360,6 +372,7 @@ class LibreOfficeConverter:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     start_new_session=(os.name == "posix"),
+                    **_windows_subprocess_kwargs(),
                 ) as proc:
                     try:
                         proc.communicate(timeout=min(self.timeout_sec, 30))

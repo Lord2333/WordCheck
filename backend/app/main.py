@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import mimetypes
 from pathlib import Path
+import sys
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -118,6 +119,22 @@ def _register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(500, _internal_error_handler)
 
 
+def _default_static_dir() -> Path:
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "frontend_dist"
+        if bundled.is_dir():
+            return bundled
+    if getattr(sys, "frozen", False):
+        exe_sibling = Path(sys.executable).resolve().parent / "frontend_dist"
+        if exe_sibling.is_dir():
+            return exe_sibling
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 2:
+        return resolved.parents[2] / "frontend" / "dist"
+    return resolved.parent / "frontend" / "dist"
+
+
 def create_app(config: RuntimeConfig) -> FastAPI:
     """Create and configure the Tech Report Workbench FastAPI application."""
     config.ensure_dirs()
@@ -186,7 +203,7 @@ def create_app(config: RuntimeConfig) -> FastAPI:
     static_dir = (
         config.static_dir
         if config.static_dir is not None
-        else Path(__file__).resolve().parents[2] / "frontend" / "dist"
+        else _default_static_dir()
     )
     static_root = static_dir.resolve()
     index_file = static_root / "index.html"

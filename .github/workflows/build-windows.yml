@@ -1,0 +1,388 @@
+name: Build Windows Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_standard:
+        description: "构建标准离线版 (standard，轻量不含本地CSC模型)"
+        type: boolean
+        default: true
+      build_full_csc:
+        description: "构建完整离线版 (full-csc，内置MacBERT4CSC离线模型)"
+        type: boolean
+        default: true
+      build_installer:
+        description: "产出安装版 (.exe 安装向导)"
+        type: boolean
+        default: true
+      build_portable:
+        description: "产出免安装便携版 (.zip 解压即用，数据存放在根目录 data/)"
+        type: boolean
+        default: true
+      create_release:
+        description: "构建完成后自动创建或更新 GitHub Release"
+        type: boolean
+        default: false
+      release_tag:
+        description: "自定义 Release Tag（留空则自动使用 v<当前版本号>）"
+        type: string
+        default: ""
+      csc_model_id:
+        description: "MacBERT4CSC 上游模型 ID"
+        type: string
+        default: "shibing624/macbert4csc-base-chinese"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build-frontend:
+    name: Verify Tests & Build Frontend
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_standard: ${{ steps.meta.outputs.build_standard }}
+      build_full_csc: ${{ steps.meta.outputs.build_full_csc }}
+      build_installer: ${{ steps.meta.outputs.build_installer }}
+      build_portable: ${{ steps.meta.outputs.build_portable }}
+      editions_json: ${{ steps.meta.outputs.editions_json }}
+      csc_model_id: ${{ steps.meta.outputs.csc_model_id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build matrix & app version
+        id: meta
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_STANDARD: ${{ inputs.build_standard }}
+          IN_FULL_CSC: ${{ inputs.build_full_csc }}
+          IN_INSTALLER: ${{ inputs.build_installer }}
+          IN_PORTABLE: ${{ inputs.build_portable }}
+          IN_MODEL_ID: ${{ inputs.csc_model_id }}
+        run: |
+          import json, os, re
+          from pathlib import Path
+
+          init_text = Path("backend/app/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          assert m, "Could not parse __version__ from backend/app/__init__.py"
+          version = m.group(1)
+
+          is_dispatch = os.environ["EVENT_NAME"] == "workflow_dispatch"
+          build_standard = (os.environ.get("IN_STANDARD", "true").lower() == "true") if is_dispatch else True
+          build_full_csc = (os.environ.get("IN_FULL_CSC", "true").lower() == "true") if is_dispatch else True
+          build_installer = (os.environ.get("IN_INSTALLER", "true").lower() == "true") if is_dispatch else True
+          build_portable = (os.environ.get("IN_PORTABLE", "true").lower() == "true") if is_dispatch else True
+          model_id = (os.environ.get("IN_MODEL_ID") or "").strip() or "shibing624/macbert4csc-base-chinese"
+
+          editions = []
+          if build_standard:
+              editions.append("standard")
+          if build_full_csc:
+              editions.append("full-csc")
+          if not editions:
+              raise SystemExit("At least one edition (build_standard or build_full_csc) must be enabled.")
+          if not build_installer and not build_portable:
+              raise SystemExit("At least one package format (build_installer or build_portable) must be enabled.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"build_standard={'true' if build_standard else 'false'}\n")
+              out.write(f"build_full_csc={'true' if build_full_csc else 'false'}\n")
+              out.write(f"build_installer={'true' if build_installer else 'false'}\n")
+              out.write(f"build_portable={'true' if build_portable else 'false'}\n")
+              out.write(f"editions_json={json.dumps(editions)}\n")
+              out.write(f"csc_model_id={model_id}\n")
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Run backend test suite
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          pytest -W error backend/tests -q
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Verify frontend & build static bundle
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Verify zero public CDN links
+        run: |
+          if grep -rnE "https?://(cdn\.|fonts\.googleapis\.com|unpkg\.com|cdn\.jsdelivr\.net)" frontend/dist; then
+            echo "Found forbidden public CDN reference in frontend/dist"
+            exit 1
+          fi
+          echo "ZERO_CDN_OK"
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 3
+
+  prepare-csc-model:
+    name: Prepare Offline MacBERT4CSC ONNX Model
+    runs-on: ubuntu-latest
+    needs: verify-and-build-frontend
+    if: needs.verify-and-build-frontend.outputs.build_full_csc == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache exported INT8 ONNX model
+        id: csc-cache
+        uses: actions/cache@v4
+        with:
+          path: build/csc-model
+          key: csc-onnx-int8-${{ needs.verify-and-build-frontend.outputs.csc_model_id }}-${{ hashFiles('scripts/prepare_csc_model.py') }}
+
+      - name: Export & INT8-quantize MacBERT4CSC model (on cache miss)
+        if: steps.csc-cache.outputs.cache-hit != 'true'
+        run: |
+          python -m venv build/venv-csc-export
+          build/venv-csc-export/bin/python -m pip install --upgrade pip wheel
+          build/venv-csc-export/bin/python -m pip install \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch
+          build/venv-csc-export/bin/python -m pip install \
+            "onnxruntime>=1.18,<2" \
+            "tokenizers>=0.19" \
+            "numpy>=1.26,<3" \
+            "transformers>=4.48,<5" \
+            "optimum[onnxruntime]>=1.24,<2" \
+            onnx
+          build/venv-csc-export/bin/python scripts/prepare_csc_model.py \
+            --out-dir build/csc-model \
+            --mirror hf \
+            --model-id "${{ needs.verify-and-build-frontend.outputs.csc_model_id }}"
+
+      - name: Verify exported ONNX model integrity
+        run: |
+          python scripts/prepare_csc_model.py --verify-only --out-dir build/csc-model
+          ls -lh build/csc-model
+
+      - name: Upload CSC ONNX model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macbert4csc-onnx
+          path: build/csc-model
+          retention-days: 3
+          compression-level: 0
+
+  package-windows:
+    name: Package Windows x64 (${{ matrix.edition }})
+    runs-on: windows-latest
+    needs:
+      - verify-and-build-frontend
+      - prepare-csc-model
+    if: >-
+      always() &&
+      needs.verify-and-build-frontend.result == 'success' &&
+      (needs.prepare-csc-model.result == 'success' || needs.prepare-csc-model.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: ${{ fromJson(needs.verify-and-build-frontend.outputs.editions_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Download frontend dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Download MacBERT4CSC ONNX artifact (full-csc only)
+        if: matrix.edition == 'full-csc'
+        uses: actions/download-artifact@v4
+        with:
+          name: macbert4csc-onnx
+          path: build/csc-model
+
+      - name: Build Windows executable, run smoke tests & package installer + portable zip
+        shell: pwsh
+        env:
+          BUILD_INSTALLER: ${{ needs.verify-and-build-frontend.outputs.build_installer }}
+          BUILD_PORTABLE: ${{ needs.verify-and-build-frontend.outputs.build_portable }}
+        run: |
+          $argsList = @(
+            "-File", "scripts/build_windows.ps1",
+            "-Edition", "${{ matrix.edition }}",
+            "-SkipFrontendBuild"
+          )
+          if ("${{ matrix.edition }}" -eq "full-csc") {
+            $argsList += @("-CscModelDir", "build/csc-model")
+          }
+          if ($env:BUILD_INSTALLER -ne "true") {
+            $argsList += "-SkipInstaller"
+          }
+          if ($env:BUILD_PORTABLE -ne "true") {
+            $argsList += "-SkipPortable"
+          }
+          pwsh @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer & portable zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wordcheck-win64-${{ matrix.edition }}-packages
+          path: |
+            packaging/windows/out/WordCheck-*-win64-${{ matrix.edition }}-setup.exe
+            packaging/windows/out/WordCheck-*-win64-${{ matrix.edition }}-setup.exe.sha256
+            packaging/windows/out/WordCheck-*-win64-${{ matrix.edition }}-portable.zip
+            packaging/windows/out/WordCheck-*-win64-${{ matrix.edition }}-portable.zip.sha256
+          retention-days: 30
+          compression-level: 0
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - verify-and-build-frontend
+      - package-windows
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wordcheck-win64-*-packages
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate combined SHA256SUMS.txt & release notes
+        shell: python
+        env:
+          APP_VERSION: ${{ needs.verify-and-build-frontend.outputs.version }}
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+
+          app_version = os.environ["APP_VERSION"]
+          assets_dir = Path("release-assets")
+          packages = sorted(
+              list(assets_dir.glob("WordCheck-*-setup.exe"))
+              + list(assets_dir.glob("WordCheck-*-portable.zip"))
+          )
+          if not packages:
+              raise SystemExit("No Windows installer (.exe) or portable (.zip) files found in release-assets/")
+
+          checksum_lines = []
+          size_map = {}
+          for pkg in packages:
+              h = hashlib.sha256()
+              with pkg.open("rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              checksum_lines.append(f"{h.hexdigest()}  {pkg.name}")
+              size_map[pkg.name] = pkg.stat().st_size / (1024 * 1024)
+
+          sums_text = "\n".join(checksum_lines) + "\n"
+          (assets_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8")
+          print(sums_text)
+
+          def _sz(fname: str) -> str:
+              return f"（约 {size_map[fname]:.1f} MB）" if fname in size_map else ""
+
+          std_setup = f"WordCheck-{app_version}-win64-standard-setup.exe"
+          std_port = f"WordCheck-{app_version}-win64-standard-portable.zip"
+          full_setup = f"WordCheck-{app_version}-win64-full-csc-setup.exe"
+          full_port = f"WordCheck-{app_version}-win64-full-csc-portable.zip"
+
+          notes = (
+              f"## WordCheck 技术报告检验工作台 v{app_version}（Windows 安装版 & 免安装便携版）\n\n"
+              "提供 **标准离线版 / 完整离线版（含 CSC 模型）** × **安装版 / 免安装便携版** 共 4 种 Windows 64 位分发包，"
+              "启动后均为**后台系统托盘 + 自动打开浏览器**：\n\n"
+              "| 分发包文件 | 形态与版本说明 |\n"
+              "| --- | --- |\n"
+              f"| `{std_setup}`{_sz(std_setup)} | **标准离线版 · 安装版**：标准安装向导（支持无管理员权限），不含本地 ONNX 谐音模型，数据存于 `%LOCALAPPDATA%\\WordCheck\\data`。 |\n"
+              f"| `{std_port}`{_sz(std_port)} | **标准离线版 · 免安装便携版**：解压后双击 `WordCheck.exe` 直接运行，所有运行文件均保存在 exe 根目录 `data\\` 下，可 U 盘随身携带。 |\n"
+              f"| `{full_setup}`{_sz(full_setup)} | **完整离线版（含 CSC 模型） · 安装版**：在标准安装版基础上额外内置 CPU 版 ONNX Runtime 与 INT8 量化 `MacBERT4CSC` 谐音纠错模型，断网即用 Layer 1.5 神经谐音引擎。 |\n"
+              f"| `{full_port}`{_sz(full_port)} | **完整离线版（含 CSC 模型） · 免安装便携版**：内置 `MacBERT4CSC` 离线模型的免安装绿色版，解压即用且全部运行数据与临时缓存保存在 exe 根目录 `data\\` 下。 |\n\n"
+              "### 使用说明\n"
+              "- **免安装便携版数据隔离**：便携版内置 `portable.flag` 标记文件，数据库（`workbench.db`）、上传与导出文件、运行日志及临时缓存全部保存在 `WordCheck.exe` 所在根目录的 `data\\` 文件夹中，不写入系统 `AppData`；请解压到有写入权限的目录（勿放入 `Program Files`）。\n"
+              "- **安装版版本切换无损保留数据**：标准安装版与完整离线安装版共享 `%LOCALAPPDATA%\\WordCheck\\data`，覆盖安装或相互切换版本不会删除审校记录、自定义词库与规则包。\n"
+              "- **涉密纯离线模式**：安装版在开始菜单内置 `WordCheck (涉密纯离线模式)` 快捷方式，便携版根目录提供 `WordCheck-OfflineOnly.bat`（均等效 `--offline-only`），代码层强制拦截一切大模型网络请求。\n"
+              "- **可选 1:1 PDF 打印版预览**：若本机已安装 LibreOffice，启动时会自动检测并解锁「1:1 打印版 (PDF)」视图；未安装时自动平滑隐藏。\n\n"
+              "### SHA-256 校验值\n"
+              "```text\n"
+              f"{sums_text}"
+              "```\n"
+          )
+          Path("release_notes.md").write_text(notes, encoding="utf-8")
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          APP_VERSION: ${{ needs.verify-and-build-frontend.outputs.version }}
+          CUSTOM_TAG: ${{ inputs.release_tag }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/WordCheck-*-setup.exe release-assets/WordCheck-*-portable.zip release-assets/SHA256SUMS.txt)
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${REF_NAME}"
+          elif [ -n "${CUSTOM_TAG}" ]; then
+            TAG="${CUSTOM_TAG}"
+          else
+            TAG="v${APP_VERSION}"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber "${ASSETS[@]}"
+            gh release edit "${TAG}" --notes-file release_notes.md
+          else
+            gh release create "${TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "WordCheck ${TAG}" \
+              --notes-file release_notes.md \
+              "${ASSETS[@]}"
+          fi

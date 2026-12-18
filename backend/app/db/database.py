@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -69,6 +70,18 @@ DEFAULT_DESENSITIZE_RULES: tuple[tuple[str, str, str, str, str, int], ...] = (
 )
 
 
+def _resolve_schema_sql_path() -> Path:
+    direct = Path(__file__).with_name("schema.sql")
+    if direct.is_file():
+        return direct
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "app" / "db" / "schema.sql"
+        if bundled.is_file():
+            return bundled
+    return direct
+
+
 class Database:
     """Thin SQLite WAL connection manager with schema bootstrap and idempotent seeds."""
 
@@ -92,7 +105,7 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        schema_sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+        schema_sql = _resolve_schema_sql_path().read_text(encoding="utf-8")
         with self.connect() as conn:
             conn.executescript(schema_sql)
             conn.execute("PRAGMA foreign_keys = ON;")

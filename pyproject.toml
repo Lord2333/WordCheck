@@ -33,9 +33,14 @@ csc = [
     "tokenizers>=0.19",
     "numpy>=1.26",
 ]
+desktop = [
+    "pystray>=0.19.5",
+    "Pillow>=10.0",
+]
 
 [project.scripts]
 report-workbench = "app.__main__:main"
+report-workbench-desktop = "app.desktop:main"
 
 [tool.setuptools]
 package-dir = {"" = "backend"}

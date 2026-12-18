@@ -377,7 +377,59 @@ rg -n "https?://(cdn|fonts\.googleapis|unpkg|jsdelivr)" frontend/dist || echo "Z
 
 ---
 
-## 10. 常见排查指引
+## 10. Windows 桌面安装包与免安装便携版构建与使用
+
+项目支持打包为 Windows 64 位**安装版（`.exe` 安装向导）**与**免安装便携版（`.zip` 解压即用）**，均无需在目标 Windows 电脑预先安装 Python 或 Node.js。启动后统一通过**系统托盘 + 自动打开默认浏览器**运行。
+
+### 10.1 四种分发包命名与选型对照
+
+| 分发包文件名 | 版本与形态 | 数据保存位置与适用场景 |
+| --- | --- | --- |
+| `WordCheck-<版本>-win64-standard-setup.exe` | 标准离线版 · 安装版 | `%LOCALAPPDATA%\WordCheck\data`；不含 ONNX/CSC 模型，轻量安装、带开始菜单/桌面快捷方式及「涉密纯离线模式」入口 |
+| `WordCheck-<版本>-win64-standard-portable.zip` | 标准离线版 · 免安装便携版 | `WordCheck.exe` 所在根目录下的 `data\`；解压双击 `WordCheck.exe` 即用（根目录附 `WordCheck-OfflineOnly.bat`） |
+| `WordCheck-<版本>-win64-full-csc-setup.exe` | 完整离线版（含 CSC）· 安装版 | `%LOCALAPPDATA%\WordCheck\data`；内置 CPU 版 `onnxruntime` + INT8 量化 `MacBERT4CSC` 权重，纯断网即启用 Layer 1.5 谐音引擎 |
+| `WordCheck-<版本>-win64-full-csc-portable.zip` | 完整离线版（含 CSC）· 免安装便携版 | `WordCheck.exe` 所在根目录下的 `data\`；免安装绿色完整离线版，数据库、上传/导出、日志与临时缓存全部随目录保存 |
+
+> **便携版数据隔离机制**：便携版根目录包含 `portable.flag` 标记文件。`WordCheck.exe` 检测到该文件后，自动将 SQLite 数据库（`workbench.db`）、`secret.key`、上传文档（`uploads/`）、导出文件（`exports/`）、运行日志（`logs/wordcheck.log`）以及 Python/`jieba` 临时缓存（`tmp/`）全部保存在 `WordCheck.exe` 所在根目录的 `data\` 文件夹中，不写入系统 `AppData`。请将便携版解压至具备写入权限的目录（如桌面、D 盘或 U 盘），勿放在 `Program Files` 只读目录。
+>
+> **安装版升级与切换**：标准安装版与完整离线安装版共享同一 `AppId` 与 `%LOCALAPPDATA%\WordCheck\data`，覆盖安装或相互切换版本时自动清理旧版程序文件与旧模型，**绝不删除用户本地数据**。
+
+### 10.2 使用 GitHub Actions 自动构建（推荐）
+
+工作流文件位于 `.github/workflows/build-windows.yml`，支持两种触发方式：
+
+1. **推送版本标签自动构建并发布 Release**：
+   ```bash
+   git tag v1.1.1
+   git push origin v1.1.1
+   ```
+   工作流将依次完成：① 后端单测 + 前端类型检查/单测/零 CDN 生产构建；② 导出并缓存 INT8 量化 `MacBERT4CSC` ONNX 模型；③ 在 `windows-latest` 上并行打包 `standard` 与 `full-csc` 两个版本，分别对安装版与便携版执行真实 `--smoke-test` 校验（含验证便携版自动写入 exe 根目录 `data/workbench.db`），同时产出 `.exe` 安装包与 `.zip` 免安装便携包；④ 自动创建 GitHub Release 并上传全部 4 个分发包与 `SHA256SUMS.txt`。
+2. **GitHub 页面手动触发（`workflow_dispatch`）**：
+   在仓库 **Actions → Build Windows Packages → Run workflow** 中可自由勾选是否构建标准版、完整离线版、安装版（`.exe`）、便携版（`.zip`），以及是否自动创建/更新 GitHub Release；即使不发布 Release，也可直接在当次运行的 **Artifacts** 中下载全部产物。
+
+### 10.3 在 Windows 本机手动一键构建
+
+在已安装 Python 3.11+、Node.js 20+ 与 Inno Setup 6（若仅打便携版可加 `-SkipInstaller` 无需 Inno Setup）的 Windows 电脑上：
+
+```powershell
+# 1. 构建标准离线版（同步产出安装版 .exe + 便携版 .zip）
+pwsh -File scripts/build_windows.ps1 -Edition standard
+
+# 2. 仅构建便携版（无需 Inno Setup）
+pwsh -File scripts/build_windows.ps1 -Edition standard -SkipInstaller
+
+# 3. 使用已导出的离线 CSC 模型构建完整离线版（安装版 + 便携版）
+pwsh -File scripts/build_windows.ps1 -Edition full-csc -CscModelDir .\data\models\macbert4csc
+
+# 4. 一次性构建全部 4 个包（自动经 hf-mirror 在线导出 INT8 CSC 模型）
+pwsh -File scripts/build_windows.ps1 -Edition both -ExportCscOnline -CscMirror hf-mirror
+```
+
+产物输出至 `packaging\windows\out\`，同时生成对应的 `.sha256` 校验文件。
+
+---
+
+## 11. 常见排查指引
 
 | 现象 | 排查方式与解决方法 |
 | --- | --- |
