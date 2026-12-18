@@ -129,6 +129,7 @@ for pkg in ("pymupdf",):
     hiddenimports += pkg_hidden
 
 excludes: list[str] = [
+    "pkg_resources",
     "pytest",
     "_pytest",
     "tkinter",
