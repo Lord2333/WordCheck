@@ -31,7 +31,7 @@ dev = [
 ]
 csc = [
     "onnxruntime>=1.18",
-    "tokenizers>=0.19",
+    "tokenizers>=0.19,<1.0",
     "numpy>=1.26",
 ]
 desktop = [

@@ -182,7 +182,7 @@ function Ensure-CscModelReady {
         )
         $exportDeps = @(
             "onnxruntime>=1.18,<2",
-            "tokenizers>=0.19",
+            "tokenizers>=0.19,<1.0",
             "numpy>=1.26,<3",
             "transformers>=4.48,<5",
             "optimum[onnxruntime]>=1.24,<2",
