@@ -880,7 +880,7 @@ def test_csc_config_cli_env_flags_schema_and_pyproject(
     assert pyproject["project"]["version"] == "1.1.1"
     csc_deps = pyproject["project"]["optional-dependencies"]["csc"]
     assert "onnxruntime>=1.18" in csc_deps
-    assert "tokenizers>=0.19" in csc_deps
+    assert "tokenizers>=0.19,<1.0" in csc_deps
     assert "numpy>=1.26" in csc_deps
 
 
