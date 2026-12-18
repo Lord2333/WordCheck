@@ -95,7 +95,43 @@ class EditOperation(BaseModel):
 
 class RuntimeStatus(BaseModel):
     status: str = "ok"
-    version: str = "1.0.0"
+    version: str = "1.1.1"
     offline_only: bool = False
     lan_llm_only: bool = False
     max_upload_bytes: int = 20 * 1024 * 1024
+    libreoffice_available: bool = False
+    libreoffice_version: str | None = None
+    csc_enabled: bool = True
+    csc_model_ready: bool = False
+    csc_model_dir: str | None = None
+
+
+class ReviewStartResponse(BaseModel):
+    job_id: str
+    session_id: str
+    status: str = "reviewing"
+    stage: str = "init"
+    percent: int = 0
+    message: str = ""
+    next_cursor: int = 0
+    done: bool = False
+    events: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ReviewStatusResponse(BaseModel):
+    job_id: str = ""
+    session_id: str
+    status: str = "reviewing"
+    stage: str = ""
+    percent: int = 0
+    completed: int = 0
+    total: int = 0
+    message: str = ""
+    streamed_issue_count: int = 0
+    total_issues: int = 0
+    failed_chunks: list[dict[str, Any]] = Field(default_factory=list)
+    cancelled: bool = False
+    error_detail: str | None = None
+    done: bool = False
+    next_cursor: int = 0
+    events: list[dict[str, Any]] = Field(default_factory=list)

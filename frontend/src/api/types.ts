@@ -1,5 +1,7 @@
 export type FileFormat = "docx" | "md" | "txt" | "pdf";
+export type DocumentViewMode = "original" | "simplified" | "pdf";
 export type BlockType = "heading" | "paragraph" | "table_cell" | "pdf_page_block";
+export type BlockAlignment = "left" | "center" | "right" | "both";
 export type IssueSeverity = "error" | "warning" | "info";
 export type IssueSource = "lexicon" | "hard_rule" | "llm" | "hybrid";
 export type IssueStatus = "pending" | "accepted" | "ignored" | "superseded";
@@ -30,6 +32,11 @@ export interface RuntimeStatus {
   offline_only: boolean;
   lan_llm_only: boolean;
   max_upload_bytes: number;
+  libreoffice_available?: boolean;
+  libreoffice_version?: string | null;
+  csc_enabled?: boolean;
+  csc_model_ready?: boolean;
+  csc_model_dir?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -40,6 +47,16 @@ export interface ProtectedSpan {
   start: number;
   end: number;
   kind: string;
+}
+
+export interface BlockImageMeta {
+  media_name: string;
+  rel_id?: string;
+  content_type?: string;
+  renderable: boolean;
+  width_pt?: number | null;
+  height_pt?: number | null;
+  source_kind?: string;
 }
 
 export interface DocumentBlock {
@@ -192,7 +209,8 @@ export interface ReviewSseProgressEvent {
 export interface ReviewSseIssuesEvent {
   type: "issues";
   stage: string;
-  issues: DraftIssue[];
+  issues?: DraftIssue[];
+  issue_count?: number;
   chunk_index?: number;
   block_ids?: string[];
 }
@@ -236,6 +254,37 @@ export type ReviewSseEvent =
   | ReviewSseCancelledEvent
   | ReviewSseDoneEvent
   | ReviewSseErrorEvent;
+
+export interface ReviewStartResponse {
+  job_id: string;
+  session_id: string;
+  status: SessionStatus;
+  stage: string;
+  percent: number;
+  message: string;
+  next_cursor: number;
+  done: boolean;
+  events: ReviewSseEvent[];
+}
+
+export interface ReviewStatusResponse {
+  job_id: string;
+  session_id: string;
+  status: SessionStatus;
+  stage: string;
+  percent: number;
+  completed: number;
+  total: number;
+  message: string;
+  streamed_issue_count: number;
+  total_issues: number;
+  failed_chunks: FailedChunk[];
+  cancelled: boolean;
+  error_detail: string | null;
+  done: boolean;
+  next_cursor: number;
+  events: ReviewSseEvent[];
+}
 
 export interface ReviewStreamHandlers {
   onProgress?: (event: ReviewSseProgressEvent) => void;

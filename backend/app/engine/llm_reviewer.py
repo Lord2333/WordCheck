@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
 import inspect
 import ipaddress
 import json
@@ -11,6 +8,9 @@ import math
 import re
 import socket
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -18,7 +18,9 @@ import httpx
 from openai import AsyncOpenAI
 
 from app.config import RuntimeConfig
-from app.engine.desensitizer import DesensitizeSession
+from app.corpus.miner import _extract_alnum_terms
+from app.engine.desensitizer import _PLACEHOLDER_TOKEN_RE, DesensitizeSession
+from app.engine.lexicon_checker import extract_indoc_high_freq_terms
 from app.models.schemas import DocumentBlock, DraftIssue
 
 # Explicit allowlist for --lan-llm-only:
@@ -45,6 +47,8 @@ _SUMMARY_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 _MAX_HINTS_PER_CHUNK = 20
+_MAX_DOC_TERMS = 30
+_MAX_DOC_TERMS_CHARS = 600
 _SUMMARY_CHUNK_INDEX = -1
 
 
@@ -325,6 +329,8 @@ def build_review_chunks(blocks: list[DocumentBlock], max_chunk_chars: int) -> li
         current_heading_path = ""
 
     for block in blocks:
+        if bool((block.source_meta or {}).get("is_toc")):
+            continue
         text = block.text or ""
         stripped = text.strip()
         is_heading = block.block_type == "heading"
@@ -577,7 +583,11 @@ def _build_summary_check_blocks(
     max_chunk_chars: int,
 ) -> tuple[DocumentBlock, ...]:
     """Select key data/conclusion blocks across the document for cross-section verification."""
-    non_empty = [b for b in blocks if (b.text or "").strip()]
+    non_empty = [
+        b
+        for b in blocks
+        if (b.text or "").strip() and not bool((b.source_meta or {}).get("is_toc"))
+    ]
     if len(non_empty) < 2:
         return ()
 
@@ -611,6 +621,75 @@ def _build_summary_check_blocks(
     return tuple(selected) if len(selected) >= 2 else ()
 
 
+def _redact_text_for_term_mining(
+    text: str,
+    desensitize_session: DesensitizeSession | None,
+    *,
+    block: DocumentBlock | None = None,
+) -> str:
+    """Replace sensitive spans and ``[[...]]`` placeholders with spaces without mutating counters."""
+    cleaned = _PLACEHOLDER_TOKEN_RE.sub(" ", text)
+    if desensitize_session is None or not cleaned:
+        return cleaned
+    spans = desensitize_session._collect_claims(cleaned, block=block)
+    if not spans:
+        return cleaned
+    parts: list[str] = []
+    cursor = 0
+    for start, end, _category in spans:
+        if start > cursor:
+            parts.append(cleaned[cursor:start])
+        parts.append(" ")
+        cursor = end
+    if cursor < len(cleaned):
+        parts.append(cleaned[cursor:])
+    return "".join(parts)
+
+
+def extract_top_doc_terms(
+    blocks: list[DocumentBlock],
+    limit: int = _MAX_DOC_TERMS,
+    min_freq: int = 2,
+    desensitize_session: DesensitizeSession | None = None,
+) -> list[str]:
+    """Extract up to ``limit`` high-frequency core domain terms from non-TOC document blocks.
+
+    When ``desensitize_session`` is provided, every matched sensitive span (and any
+    ``[[CATEGORY_NN]]`` placeholder) is stripped into whitespace *before* n-gram/token
+    mining so neither sensitive sub-tokens nor placeholder tokens ever enter the returned
+    term list, without mutating ``desensitize_session`` placeholder counters.
+    """
+    cap = max(0, int(limit))
+    if cap == 0 or not blocks:
+        return []
+
+    sanitized_blocks: list[DocumentBlock] = []
+    sanitized_texts: list[str] = []
+    for block in blocks:
+        if not block.text or not block.text.strip():
+            continue
+        if bool((block.source_meta or {}).get("is_toc")):
+            continue
+        redacted = _redact_text_for_term_mining(block.text, desensitize_session, block=block)
+        if not redacted.strip():
+            continue
+        sanitized_texts.append(redacted)
+        sanitized_blocks.append(
+            block if redacted == block.text else block.model_copy(update={"text": redacted})
+        )
+
+    if not sanitized_texts:
+        return []
+
+    term_freqs: dict[str, int] = extract_indoc_high_freq_terms(sanitized_blocks, min_freq=min_freq)
+    for term, freq in _extract_alnum_terms(sanitized_texts, min_freq=min_freq).items():
+        if term and freq >= min_freq and not _PLACEHOLDER_TOKEN_RE.search(term):
+            term_freqs[term] = max(term_freqs.get(term, 0), freq)
+
+    ranked = sorted(term_freqs.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
+    return [term for term, _ in ranked[:cap]]
+
+
 class LlmReviewer:
     """Chunked OpenAI v1 async reviewer with reversible desensitization and egress guards."""
 
@@ -638,11 +717,13 @@ class LlmReviewer:
         masked_blocks: list[tuple[str, str]],
         checklist: list[str] | None,
         masked_hints: list[str],
+        masked_doc_terms: list[str] | None = None,
         is_summary_check: bool = False,
     ) -> list[dict[str, str]]:
         effective_system = (system_prompt or "").strip() or (
-            "你是一名严谨的技术报告审校专家。请仅输出严格 JSON 数组，"
-            "原样保留任何 [[CATEGORY_NN]] 脱敏占位符。"
+            "你是一名严谨的技术报告审校专家。请重点检查同音/谐音真词错别字"
+            "（如“电极屠夫工艺”→“电极涂敷工艺”）、专业术语错用、语病与逻辑矛盾，"
+            "仅输出严格 JSON 数组，原样保留任何 [[CATEGORY_NN]] 脱敏占位符。"
         )
         lines: list[str] = []
         if is_summary_check:
@@ -657,6 +738,32 @@ class LlmReviewer:
                     item_str = str(item).strip()
                     if item_str:
                         lines.append(f"{idx}. {item_str}")
+            if masked_doc_terms:
+                bounded_terms: list[str] = []
+                used_chars = 0
+                seen_terms: set[str] = set()
+                for raw_term in masked_doc_terms:
+                    cleaned_term = str(raw_term).strip()
+                    if (
+                        not cleaned_term
+                        or cleaned_term in seen_terms
+                        or _PLACEHOLDER_TOKEN_RE.search(cleaned_term)
+                    ):
+                        continue
+                    extra = len(cleaned_term) + (1 if bounded_terms else 0)
+                    if bounded_terms and (
+                        len(bounded_terms) >= _MAX_DOC_TERMS
+                        or used_chars + extra > _MAX_DOC_TERMS_CHARS
+                    ):
+                        break
+                    seen_terms.add(cleaned_term)
+                    bounded_terms.append(cleaned_term)
+                    used_chars += extra
+                if bounded_terms:
+                    lines.append(
+                        "本文档高频核心术语（请结合上下文排查同音/谐音真词错别字与术语误写）："
+                        + "、".join(bounded_terms)
+                    )
             if masked_hints:
                 lines.append("相关术语/易混词提示：")
                 for hint in masked_hints:
@@ -797,6 +904,7 @@ class LlmReviewer:
         summary_check: bool = False,
         target_chunk_indices: list[int] | None = None,
         cancel_event: asyncio.Event | None = None,
+        doc_terms: list[str] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream LLM review events across document chunks with desensitization & retry."""
         # Pre-flight egress guard MUST run before creating any client or touching the network.
@@ -827,6 +935,29 @@ class LlmReviewer:
                 return text
             return desensitize_session.mask_text(text)
 
+        def _mask_block(block: DocumentBlock) -> str:
+            if desensitize_session is None or not block.text:
+                return block.text
+            return desensitize_session.mask_block(block)
+
+        def _mask_heading_path(heading_path: str) -> str:
+            if desensitize_session is None or not heading_path:
+                return heading_path
+            parts: list[str] = []
+            for segment in heading_path.split(" > "):
+                if not segment:
+                    parts.append(segment)
+                    continue
+                probe = DocumentBlock(
+                    block_id="__heading_path__",
+                    block_type="heading",
+                    order_index=-1,
+                    original_text=segment,
+                    text=segment,
+                )
+                parts.append(desensitize_session.mask_block(probe))
+            return " > ".join(parts)
+
         # Pre-reserve literal placeholders & build masked payloads in deterministic document order.
         if desensitize_session is not None:
             for blk in blocks:
@@ -834,26 +965,56 @@ class LlmReviewer:
                     desensitize_session._reserve_literal_placeholders(blk.text)
 
         masked_checklist = [_mask(str(item)) for item in (checklist or []) if str(item).strip()]
-        chunk_payloads: list[tuple[ReviewChunk, list[dict[str, str]]]] = []
+        staged_chunks: list[
+            tuple[ReviewChunk, str, list[tuple[str, str]], list[str]]
+        ] = []
         for chunk in selected_chunks:
             raw_joined = "\n".join(b.text for b in chunk.blocks)
             raw_hints = _select_relevant_confusion_hints(raw_joined, confusion_hints)
-            masked_heading = _mask(chunk.heading_path)
-            masked_blocks = [(b.block_id, _mask(b.text)) for b in chunk.blocks]
+            masked_heading = _mask_heading_path(chunk.heading_path)
+            masked_blocks = [(b.block_id, _mask_block(b)) for b in chunk.blocks]
             masked_hints = [_mask(h) for h in raw_hints]
+            staged_chunks.append((chunk, masked_heading, masked_blocks, masked_hints))
+
+        # Mine top-30 document core terms from redacted text so neither sensitive entity
+        # sub-tokens nor [[CATEGORY_NN]] placeholders leak into prompts or shift counters.
+        masked_doc_terms: list[str] = []
+        if staged_chunks:
+            if doc_terms is None:
+                masked_doc_terms = extract_top_doc_terms(
+                    blocks,
+                    limit=_MAX_DOC_TERMS,
+                    desensitize_session=desensitize_session,
+                )
+            else:
+                for raw_t in doc_terms:
+                    cleaned_t = str(raw_t).strip()
+                    if not cleaned_t or _PLACEHOLDER_TOKEN_RE.search(cleaned_t):
+                        continue
+                    if desensitize_session is not None and desensitize_session._collect_claims(
+                        cleaned_t
+                    ):
+                        continue
+                    masked_doc_terms.append(cleaned_t)
+                    if len(masked_doc_terms) >= _MAX_DOC_TERMS:
+                        break
+
+        chunk_payloads: list[tuple[ReviewChunk, list[dict[str, str]]]] = []
+        for chunk, masked_heading, masked_blocks, masked_hints in staged_chunks:
             messages = self._build_chunk_messages(
                 system_prompt=system_prompt,
                 masked_heading_path=masked_heading,
                 masked_blocks=masked_blocks,
                 checklist=masked_checklist,
                 masked_hints=masked_hints,
+                masked_doc_terms=masked_doc_terms,
                 is_summary_check=False,
             )
             chunk_payloads.append((chunk, messages))
 
         summary_messages: list[dict[str, str]] | None = None
         if summary_blocks:
-            masked_summary_blocks = [(b.block_id, _mask(b.text)) for b in summary_blocks]
+            masked_summary_blocks = [(b.block_id, _mask_block(b)) for b in summary_blocks]
             summary_messages = self._build_chunk_messages(
                 system_prompt=system_prompt,
                 masked_heading_path="",

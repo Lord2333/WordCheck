@@ -11,11 +11,14 @@ import {
   Pencil,
   PlugZap,
   Plus,
+  Printer,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Star,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -391,6 +394,181 @@ export function SettingsHistoryPage({
           </button>
         </div>
       )}
+
+      {/* Section 0: Optional Local Engines Status */}
+      <section
+        data-testid="optional-engines-section"
+        className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Wrench className="h-4 w-4 text-blue-600" />
+            <h2 className="text-sm font-semibold text-slate-900">可选本地引擎状态</h2>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            纯本地可选增强，未安装或未开启时自动降级，不影响离线审校与原版纸面
+          </span>
+        </div>
+
+        <div className="grid gap-4 p-5 md:grid-cols-2">
+          {/* LibreOffice 1:1 PDF Preview */}
+          <div
+            data-testid="engine-status-libreoffice"
+            className="rounded-lg border border-slate-200 bg-slate-50/50 p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Printer className="h-4 w-4 text-slate-700" />
+                <h3 className="text-xs font-semibold text-slate-900">
+                  LibreOffice 1:1 打印预览
+                </h3>
+              </div>
+              {runtimeStatus.libreoffice_available ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" />
+                  已就绪
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                  未安装（可选）
+                </span>
+              )}
+            </div>
+
+            {runtimeStatus.libreoffice_available ? (
+              <div className="mt-2.5 space-y-1.5 text-xs text-slate-600">
+                <p className="leading-5">
+                  已启用工作台 <span className="font-medium text-slate-800">「1:1 打印版 (PDF)」</span>{" "}
+                  视图，可将 <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">.docx</code>{" "}
+                  实时转换为与 Word 打印分页一致的 PDF 核对视图。
+                </p>
+                {runtimeStatus.libreoffice_version && (
+                  <p className="font-mono text-[11px] text-slate-500">
+                    检测到版本：{runtimeStatus.libreoffice_version}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="mt-2.5 space-y-2 text-xs text-slate-600">
+                <p className="leading-5">
+                  未安装不影响「原版纸面」与「精简审校」视图正常使用；如需与 Word 打印完全一致的分页核对，请安装本机 LibreOffice 并确保{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">soffice</code>{" "}
+                  在系统 PATH 中，或通过{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">WORKBENCH_LIBREOFFICE_BIN</code>{" "}
+                  /{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">--libreoffice-bin</code>{" "}
+                  指定路径（若此前禁用了预览，请移除{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">--no-libreoffice-preview</code>{" "}
+                  或设置{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW=1</code>
+                  ），重启服务即可自动启用。
+                </p>
+                <div className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-500">
+                  macOS: brew install --cask libreoffice · Linux: apt install libreoffice-writer
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Offline Homophone Model (MacBERT4CSC) */}
+          <div
+            data-testid="engine-status-csc"
+            className="rounded-lg border border-slate-200 bg-slate-50/50 p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-indigo-600" />
+                <h3 className="text-xs font-semibold text-slate-900">
+                  离线谐音模型 (MacBERT4CSC)
+                </h3>
+              </div>
+              {runtimeStatus.csc_enabled && runtimeStatus.csc_model_ready ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                  <CheckCircle2 className="h-3 w-3" />
+                  已启用并就绪
+                </span>
+              ) : runtimeStatus.csc_enabled && !runtimeStatus.csc_model_ready ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                  <AlertCircle className="h-3 w-3" />
+                  已启用 · 模型未就绪
+                </span>
+              ) : runtimeStatus.csc_model_ready ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">
+                  模型已下载 · 未开启
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                  未启用（可选）
+                </span>
+              )}
+            </div>
+
+            {runtimeStatus.csc_enabled && runtimeStatus.csc_model_ready ? (
+              <div className="mt-2.5 space-y-1.5 text-xs text-slate-600">
+                <p className="leading-5">
+                  本地离线中文拼写纠错模型已激活，可在纯离线模式下深度识别同音/近音错别字且零数据外发。
+                </p>
+                {runtimeStatus.csc_model_dir && (
+                  <p className="truncate font-mono text-[11px] text-slate-500">
+                    模型目录：{runtimeStatus.csc_model_dir}
+                  </p>
+                )}
+              </div>
+            ) : runtimeStatus.csc_enabled && !runtimeStatus.csc_model_ready ? (
+              <div className="mt-2.5 space-y-1.5 text-xs text-amber-900">
+                <p className="leading-5">
+                  已启用 CSC 开关，但未在模型目录检测到可用 ONNX 权重，当前已自动回退至词库 + 拼音规则层。可运行{" "}
+                  <code className="rounded bg-amber-100/90 px-1 py-0.5 text-[11px]">python3 scripts/prepare_csc_model.py</code>{" "}
+                  准备权重，或通过{" "}
+                  <code className="rounded bg-amber-100/90 px-1 py-0.5 text-[11px]">WORKBENCH_CSC_MODEL_DIR</code>{" "}
+                  /{" "}
+                  <code className="rounded bg-amber-100/90 px-1 py-0.5 text-[11px]">--csc-model-dir</code>{" "}
+                  指定模型目录后重启服务。
+                </p>
+                {runtimeStatus.csc_model_dir && (
+                  <p className="truncate font-mono text-[11px] text-amber-800">
+                    当前目录：{runtimeStatus.csc_model_dir}
+                  </p>
+                )}
+              </div>
+            ) : runtimeStatus.csc_model_ready ? (
+              <div className="mt-2.5 space-y-1.5 text-xs text-slate-600">
+                <p className="leading-5">
+                  已检测到本地 MacBERT4CSC 权重，但当前已禁用 CSC 引擎。重启服务时移除{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">--disable-csc</code>{" "}
+                  （或设置环境变量{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">WORKBENCH_CSC_ENABLED=1</code>
+                  ）即可启用。
+                </p>
+                {runtimeStatus.csc_model_dir && (
+                  <p className="truncate font-mono text-[11px] text-slate-500">
+                    模型目录：{runtimeStatus.csc_model_dir}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="mt-2.5 space-y-2 text-xs text-slate-600">
+                <p className="leading-5">
+                  未启用不影响内置专业词库、拼音谐音索引与硬规范毫秒级审校；如需更高召回的纯离线语义谐音检错，请先运行{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">python3 scripts/prepare_csc_model.py</code>{" "}
+                  准备本地 MacBERT4CSC ONNX 模型并通过{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">WORKBENCH_CSC_MODEL_DIR</code>{" "}
+                  /{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">--csc-model-dir</code>{" "}
+                  指定目录，启动时确保移除{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">--disable-csc</code>{" "}
+                  （或设置{" "}
+                  <code className="rounded bg-slate-200/70 px-1 py-0.5 text-[11px]">WORKBENCH_CSC_ENABLED=1</code>
+                  ）。
+                </p>
+                <div className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-500">
+                  python -m app --csc-model-dir /path/to/macbert4csc
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
 
       {/* Section 1: OpenAI v1 LLM Endpoints */}
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
@@ -776,11 +954,11 @@ export function SettingsHistoryPage({
             <thead className="bg-slate-50 text-slate-600">
               <tr>
                 <th className="border-b border-slate-200 px-4 py-2.5 font-medium">报告文件</th>
-                <th className="border-b border-slate-200 px-3 py-2.5 font-medium">格式 / 模式</th>
-                <th className="border-b border-slate-200 px-3 py-2.5 font-medium">状态</th>
-                <th className="border-b border-slate-200 px-3 py-2.5 font-medium">段落 / 问题统计</th>
-                <th className="border-b border-slate-200 px-3 py-2.5 font-medium">更新时间</th>
-                <th className="border-b border-slate-200 px-4 py-2.5 text-right font-medium">操作与快捷导出</th>
+                <th className="whitespace-nowrap border-b border-slate-200 px-3 py-2.5 font-medium">格式 / 模式</th>
+                <th className="whitespace-nowrap border-b border-slate-200 px-3 py-2.5 font-medium">状态</th>
+                <th className="whitespace-nowrap border-b border-slate-200 px-3 py-2.5 font-medium">段落 / 问题统计</th>
+                <th className="whitespace-nowrap border-b border-slate-200 px-3 py-2.5 font-medium">更新时间</th>
+                <th className="whitespace-nowrap border-b border-slate-200 px-4 py-2.5 text-right font-medium">操作与快捷导出</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -810,22 +988,22 @@ export function SettingsHistoryPage({
                           {sess.id}
                         </div>
                       </td>
-                      <td className="px-3 py-3">
-                        <span className="mr-1.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-700">
+                      <td className="whitespace-nowrap px-3 py-3">
+                        <span className="mr-1.5 inline-flex items-center whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-slate-700">
                           {sess.file_format}
                         </span>
-                        <span className="text-[11px] text-slate-500">
+                        <span className="whitespace-nowrap text-[11px] text-slate-500">
                           {sess.mode === "hybrid" ? "离线+大模型" : "纯离线"}
                         </span>
                       </td>
-                      <td className="px-3 py-3">
+                      <td className="whitespace-nowrap px-3 py-3">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${statusMeta.badgeClass}`}
+                          className={`inline-flex items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${statusMeta.badgeClass}`}
                         >
                           {statusMeta.label}
                         </span>
                       </td>
-                      <td className="px-3 py-3 text-slate-600">
+                      <td className="whitespace-nowrap px-3 py-3 text-slate-600">
                         <span>{sess.block_count} 段</span>
                         <span className="mx-1.5 text-slate-300">|</span>
                         <span>共 {sess.issue_count} 题</span>
@@ -840,7 +1018,7 @@ export function SettingsHistoryPage({
                           待处理 {sess.pending_issue_count}
                         </span>
                       </td>
-                      <td className="px-3 py-3 text-slate-500">
+                      <td className="whitespace-nowrap px-3 py-3 text-slate-500">
                         {formatDateTime(sess.updated_at)}
                       </td>
                       <td className="px-4 py-3">

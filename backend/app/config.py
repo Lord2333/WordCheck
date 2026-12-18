@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -30,6 +31,13 @@ class RuntimeConfig:
     lan_llm_only: bool = False
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     static_dir: Path | None = None
+    enable_libreoffice_preview: bool = True
+    libreoffice_bin: str | None = None
+    libreoffice_timeout_sec: int = 60
+    csc_enabled: bool = True
+    csc_model_dir: Path | None = None
+    csc_min_prob: float = 0.85
+    csc_min_margin: float = 0.50
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir)
@@ -37,6 +45,32 @@ class RuntimeConfig:
             self.static_dir = Path(self.static_dir)
         if self.max_upload_bytes <= 0:
             raise ValueError("max_upload_bytes must be a positive integer")
+        self.enable_libreoffice_preview = bool(self.enable_libreoffice_preview)
+        if self.libreoffice_bin is not None:
+            cleaned_bin = str(self.libreoffice_bin).strip()
+            self.libreoffice_bin = cleaned_bin or None
+        if isinstance(self.libreoffice_timeout_sec, bool) or int(self.libreoffice_timeout_sec) <= 0:
+            raise ValueError("libreoffice_timeout_sec must be a positive integer")
+        self.libreoffice_timeout_sec = int(self.libreoffice_timeout_sec)
+
+        self.csc_enabled = bool(self.csc_enabled)
+        if self.csc_model_dir is not None:
+            cleaned_dir = str(self.csc_model_dir).strip()
+            self.csc_model_dir = Path(cleaned_dir) if cleaned_dir else None
+
+        if isinstance(self.csc_min_prob, bool):
+            raise ValueError("csc_min_prob must be a finite float in (0.0, 1.0]")
+        min_prob = float(self.csc_min_prob)
+        if not math.isfinite(min_prob) or not (0.0 < min_prob <= 1.0):
+            raise ValueError("csc_min_prob must be a finite float in (0.0, 1.0]")
+        self.csc_min_prob = min_prob
+
+        if isinstance(self.csc_min_margin, bool):
+            raise ValueError("csc_min_margin must be a finite float in [0.0, 1.0]")
+        min_margin = float(self.csc_min_margin)
+        if not math.isfinite(min_margin) or not (0.0 <= min_margin <= 1.0):
+            raise ValueError("csc_min_margin must be a finite float in [0.0, 1.0]")
+        self.csc_min_margin = min_margin
 
     @property
     def uploads_dir(self) -> Path:
@@ -53,6 +87,14 @@ class RuntimeConfig:
     @property
     def secret_key_path(self) -> Path:
         return self.data_dir / "secret.key"
+
+    @property
+    def default_csc_model_dir(self) -> Path:
+        return self.data_dir / "models" / "macbert4csc"
+
+    @property
+    def resolved_csc_model_dir(self) -> Path:
+        return self.csc_model_dir if self.csc_model_dir is not None else self.default_csc_model_dir
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

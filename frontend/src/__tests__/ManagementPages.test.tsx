@@ -1,6 +1,25 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DocxOriginalPaneProps } from "../components/DocxOriginalPane";
+import type { PdfPreviewPaneProps } from "../components/PdfPreviewPane";
+
+vi.mock("../components/DocxOriginalPane", () => ({
+  DocxOriginalPane: (props: DocxOriginalPaneProps) => (
+    <div data-testid="mock-docx-original-pane" data-session-id={props.sessionId}>
+      原版纸面预览 ({props.sessionId})
+    </div>
+  ),
+}));
+
+vi.mock("../components/PdfPreviewPane", () => ({
+  PdfPreviewPane: (props: PdfPreviewPaneProps) => (
+    <div data-testid="mock-pdf-preview-pane" data-session-id={props.sessionId}>
+      PDF 预览 ({props.sessionId})
+    </div>
+  ),
+}));
+
 import App from "../App";
 import { ApiError, apiClient } from "../api/client";
 import type {
@@ -223,7 +242,7 @@ const MOCK_SESSIONS: SessionSummary[] = [
 
 const OFFLINE_STATUS: RuntimeStatus = {
   status: "ok",
-  version: "1.0.0",
+  version: "1.1.1",
   offline_only: true,
   lan_llm_only: false,
   max_upload_bytes: 20 * 1024 * 1024,
@@ -231,7 +250,7 @@ const OFFLINE_STATUS: RuntimeStatus = {
 
 const LAN_ONLY_STATUS: RuntimeStatus = {
   status: "ok",
-  version: "1.0.0",
+  version: "1.1.1",
   offline_only: false,
   lan_llm_only: true,
   max_upload_bytes: 20 * 1024 * 1024,
@@ -581,7 +600,21 @@ describe("Management Pages & App Shell (Task 11)", () => {
     });
 
     // 4. Historical sessions enforce export format constraints (PDF row cannot export .docx)
+    // and keep status badges / format / timestamp columns single-line (no vertical wrapping)
+    const docxRow = screen.getByTestId("history-session-sess_docx_1");
+    const statusBadge = within(docxRow).getByText("已完成");
+    expect(statusBadge).toHaveClass("inline-flex", "items-center", "whitespace-nowrap");
+    const docxCells = within(docxRow).getAllByRole("cell");
+    expect(docxCells[1]).toHaveClass("whitespace-nowrap"); // 格式 / 模式
+    expect(docxCells[2]).toHaveClass("whitespace-nowrap"); // 状态
+    expect(docxCells[4]).toHaveClass("whitespace-nowrap"); // 更新时间
+
     const pdfRow = screen.getByTestId("history-session-sess_pdf_2");
+    expect(within(pdfRow).getByText("已完成")).toHaveClass(
+      "inline-flex",
+      "items-center",
+      "whitespace-nowrap"
+    );
     expect(within(pdfRow).queryByRole("button", { name: /修改版 \.docx/ })).not.toBeInTheDocument();
     expect(within(pdfRow).getByRole("button", { name: /意见表 \.xlsx/ })).toBeEnabled();
   });
@@ -603,7 +636,7 @@ describe("Management Pages & App Shell (Task 11)", () => {
 
     // Header title, version badge, and 4 navigation views
     expect(screen.getByText("技术报告检验工作台")).toBeInTheDocument();
-    expect(screen.getByText("v1.0.0")).toBeInTheDocument();
+    expect(screen.getByText("v1.1.1")).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /检验工作台/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /历史语料与词库/ })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /规则包与脱敏/ })).toBeInTheDocument();
@@ -628,6 +661,11 @@ describe("Management Pages & App Shell (Task 11)", () => {
     await waitFor(() => {
       expect(getSessionSpy).toHaveBeenCalledWith("sess_docx_1");
     });
+    expect(await screen.findByTestId("mock-docx-original-pane")).toHaveAttribute(
+      "data-session-id",
+      "sess_docx_1"
+    );
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
     expect(await screen.findByText("变电站系统运行稳定。")).toBeInTheDocument();
   });
 
@@ -1043,5 +1081,102 @@ describe("Management Pages & App Shell (Task 11)", () => {
     const nonAsciiToken = within(maskedBox).getByText("[[客户_01]]");
     expect(lowerToken).toHaveClass("bg-indigo-100");
     expect(nonAsciiToken).toHaveClass("bg-indigo-100");
+  });
+
+  it("displays optional local engine status card for LibreOffice 1:1 preview and MacBERT4CSC across ready and unavailable states", async () => {
+    const unavailableStatus: RuntimeStatus = {
+      ...OFFLINE_STATUS,
+      libreoffice_available: false,
+      libreoffice_version: null,
+      csc_enabled: false,
+      csc_model_ready: false,
+      csc_model_dir: null,
+    };
+
+    const { rerender } = render(
+      <SettingsHistoryPage runtimeStatus={unavailableStatus} onOpenSession={vi.fn()} />
+    );
+
+    const engineSection = await screen.findByTestId("optional-engines-section");
+    expect(within(engineSection).getByText("可选本地引擎状态")).toBeInTheDocument();
+
+    const loCard = within(engineSection).getByTestId("engine-status-libreoffice");
+    expect(within(loCard).getByText("LibreOffice 1:1 打印预览")).toBeInTheDocument();
+    expect(within(loCard).getByText("未安装（可选）")).toBeInTheDocument();
+    expect(loCard).toHaveTextContent("soffice");
+    expect(loCard).toHaveTextContent("WORKBENCH_LIBREOFFICE_BIN");
+    expect(loCard).toHaveTextContent("--libreoffice-bin");
+    expect(loCard).toHaveTextContent("--no-libreoffice-preview");
+    expect(loCard).toHaveTextContent("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW=1");
+
+    const cscCard = within(engineSection).getByTestId("engine-status-csc");
+    expect(within(cscCard).getByText("离线谐音模型 (MacBERT4CSC)")).toBeInTheDocument();
+    expect(within(cscCard).getByText("未启用（可选）")).toBeInTheDocument();
+    expect(cscCard).toHaveTextContent("WORKBENCH_CSC_MODEL_DIR");
+    expect(cscCard).toHaveTextContent("--csc-model-dir");
+    expect(cscCard).toHaveTextContent("--disable-csc");
+    expect(cscCard).toHaveTextContent("WORKBENCH_CSC_ENABLED=1");
+    expect(cscCard).toHaveTextContent("python3 scripts/prepare_csc_model.py");
+    expect(cscCard).toHaveTextContent("python -m app --csc-model-dir /path/to/macbert4csc");
+    expect(cscCard).not.toHaveTextContent("--enable-csc");
+
+    // Ready state for both engines
+    rerender(
+      <SettingsHistoryPage
+        runtimeStatus={{
+          ...LAN_ONLY_STATUS,
+          libreoffice_available: true,
+          libreoffice_version: "LibreOffice 24.2.7",
+          csc_enabled: true,
+          csc_model_ready: true,
+          csc_model_dir: "/opt/models/macbert4csc",
+        }}
+        onOpenSession={vi.fn()}
+      />
+    );
+
+    expect(within(loCard).getByText("已就绪")).toBeInTheDocument();
+    expect(within(loCard).getByText(/LibreOffice 24\.2\.7/)).toBeInTheDocument();
+    expect(within(cscCard).getByText("已启用并就绪")).toBeInTheDocument();
+    expect(within(cscCard).getByText(/\/opt\/models\/macbert4csc/)).toBeInTheDocument();
+
+    // CSC enabled but model weights not ready
+    rerender(
+      <SettingsHistoryPage
+        runtimeStatus={{
+          ...LAN_ONLY_STATUS,
+          libreoffice_available: false,
+          csc_enabled: true,
+          csc_model_ready: false,
+          csc_model_dir: "/tmp/missing-csc",
+        }}
+        onOpenSession={vi.fn()}
+      />
+    );
+
+    expect(within(cscCard).getByText("已启用 · 模型未就绪")).toBeInTheDocument();
+    expect(within(cscCard).getByText(/\/tmp\/missing-csc/)).toBeInTheDocument();
+    expect(cscCard).toHaveTextContent("WORKBENCH_CSC_MODEL_DIR");
+    expect(cscCard).toHaveTextContent("--csc-model-dir");
+    expect(cscCard).toHaveTextContent("python3 scripts/prepare_csc_model.py");
+
+    // CSC model downloaded locally but explicitly disabled
+    rerender(
+      <SettingsHistoryPage
+        runtimeStatus={{
+          ...LAN_ONLY_STATUS,
+          libreoffice_available: false,
+          csc_enabled: false,
+          csc_model_ready: true,
+          csc_model_dir: "/opt/models/macbert4csc",
+        }}
+        onOpenSession={vi.fn()}
+      />
+    );
+
+    expect(within(cscCard).getByText("模型已下载 · 未开启")).toBeInTheDocument();
+    expect(cscCard).toHaveTextContent("--disable-csc");
+    expect(cscCard).toHaveTextContent("WORKBENCH_CSC_ENABLED=1");
+    expect(cscCard).not.toHaveTextContent("--enable-csc");
   });
 });

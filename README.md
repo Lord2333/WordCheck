@@ -1,53 +1,86 @@
 # WordCheck（技术报告检验工作台）
 
-**WordCheck（Tech Report Workbench）** 是一款本地优先（Local-First）的技术报告智能审校与无损回写工作台（当前版本 `v1.0.0`）。项目面向方案设计、测试验证、项目交付等工程与研发技术报告，支持在普通无独显电脑上纯离线完成专业术语与格式规范校验，也支持经本地可逆脱敏后安全接入 OpenAI v1 兼容大模型进行深度语义审校。
+**WordCheck（Tech Report Workbench）** 是一款本地优先（Local-First）的技术报告智能审校与无损回写工作台（当前版本 **`v1.1.1`**）。项目面向方案设计、评价评估、测试验证与项目交付等工程及研发技术报告，支持在普通无独显电脑上纯离线完成专业术语、谐音错字与格式规范校验，也支持经本地可逆脱敏后安全接入 OpenAI v1 兼容大模型进行深度语义审校。
+
+> 详细部署选项、离线局域网 CSC 模型准备、CLI 参数/环境变量对照、反向代理配置与排查指南请参阅 [docs/USAGE.md](docs/USAGE.md)。
 
 ## 核心特性
 
-- **三层渐进式审校管线**：融合离线历史语料词库（自动挖掘领域术语、拼音/编辑距离纠错与易混概念表）、离线工程硬规范检查（章节与图表编号、交叉引用、单位、标点、术语一致性），以及可选的 OpenAI v1 兼容大模型语义审校（支持云端 API 与本机/内网 Ollama、vLLM）。
-- **WPS 风格左右联动工作台**：左侧展示带自动编号的正文与表格高亮视图，右侧提供可筛选的问题清单，支持点击定位、原位替换、手工微调、加入白名单与完整 Undo/Redo，审核反馈自动反哺本地词库。
-- **多格式支持与无损导出**：完整支持 `.docx`、`.md`、`.txt` 及文本层 `.pdf`（只读）；提供修改版 `.docx`（Run 级保真回写）、修改版+剩余问题批注、未改动原稿+全量批注，以及 `.xlsx`/`.md` 审校意见汇总表等多种交付方式。
-- **严格离线与隐私保护**：提供 `--offline-only`（涉密纯离线硬锁）与 `--lan-llm-only`（仅允许本机/内网模型）双轨隔离策略，内置本地可逆脱敏网关、API Key 本地加密存储与零公网 CDN 前端打包。
-- **单命令轻量运行**：由 Python FastAPI 单端口托管静态前端与本地 SQLite 数据库，无需额外数据库或容器依赖。
+- **多层次离线与混合审校管线**：
+  - **Layer 1 · 词库、语料与冷启动自洽引擎（离线）**：内置 300+ 高置信度技术/工程易错词表，支持导入历史定稿报告按行业标签沉淀专业术语与搭配；即使在空历史词库冷启动下，仍可通过「A+B 双轨门控」自洽挖掘文档高频术语并检出真词同音错字，同时严格压降跨词界误报。
+  - **Layer 1.5 · 可选离线 ONNX `MacBERT4CSC` 谐音引擎（纯 CPU）**：显式安装 `.[csc]` 并准备本地权重后启用（运行期零联网下载），内置音形校验与白名单/领域词/标准号盾牌；未安装或未启用时自动平滑降级。
+  - **Layer 2 · 工程硬规范引擎（离线）**：自动解析 `.docx` 多级编号，校验章节与图表编号连贯性、空格分隔题注与正文交叉引用（自动豁免 `TOC` 目录与受保护域）、表格单元格级跨段落括号平衡、全篇术语一致性、工程单位大小写与中英文标点规范。
+  - **Layer 3 · OpenAI v1 兼容大模型语义审校（可选）**：支持本机/内网 Ollama、vLLM 及云端兼容端点，自动跳过目录块并注入脱敏后的文档核心术语摘要，支持跨章节指标一致性核查。
+- **三模式文档审校视图与 WPS 风格联动**：
+  - **原版纸面**（`.docx` 默认）：通过无损预览流（原稿零改动，旧版 VML 图片自动归一化）结合本地 `docx-preview` 还原排版，支持跨 Run 波浪线高亮、缩放感知零漂移定位、宽表完整滚动与单块局部刷新。
+  - **精简审校**（全格式通用）：结构化正文/表格与内联图片展示，支持双坐标系手工改写、单段重检、前后端同源的高置信安全一键采纳、加白反馈沉淀及完整 Undo/Redo。
+  - **1:1 打印版 (PDF)**（可选增强）：本机检测到 LibreOffice 时自动解锁，使用本地打包 PDF.js Worker 零外链渲染；未安装时自动隐藏。
+- **多格式支持与 4 类交付导出**：完整支持 `.docx`（Run 级 XML 保真回写）、`.md`、`.txt` 及文本层 `.pdf`（只读）；支持导出修改版 `.docx`、修改版含待处理批注 `.docx`、原稿一字不动加全量批注 `.docx`、`.xlsx`/`.md` 审校意见汇总表及纯文本修改版。
+- **反向代理容错与双轨离线安全**：所有 `/api/*` 响应携带 `X-WordCheck-API: 1` 标识头，SSE 审校流遇代理拦截或缓冲时自动降级为短连接 JSON 轮询；提供 `--offline-only`（涉密纯离线硬锁）与 `--lan-llm-only`（仅回环/内网地址）双轨隔离、本地可逆脱敏网关（防四级章号/版本号误脱敏）、Fernet 密钥加密存储 API Key，且前端按需拆包构建、零公网 CDN 依赖。
 
 ## 技术栈
 
-- **后端**：Python 3.11+、FastAPI、SQLite (WAL)、`python-docx` / `lxml` / `pymupdf` / `openpyxl`、`jieba` / `pypinyin` / `pyahocorasick`
-- **前端**：React 19、TypeScript、Vite、Tailwind CSS v4
+- **后端**：Python 3.11+、FastAPI、SQLite (WAL)、`python-docx` / `lxml` / `pymupdf` / `openpyxl`、`jieba` / `pypinyin` / `pyahocorasick`；可选 `[csc]`（`onnxruntime`、`tokenizers`、`numpy`）；可选系统组件 LibreOffice (`soffice`)
+- **前端**：React 19、TypeScript、Vite 6、Tailwind CSS v4、`docx-preview`、`jszip`、`pdfjs-dist`（本地 Worker 打包）
 
 ## 快速开始
 
+### 方式 A：部署向导（推荐）
+
+内置纯标准库脚本 `scripts/deploy_setup.py`，可按需自由选择是否安装 LibreOffice 与离线 CSC 模型：
+
 ```bash
-# 1. 安装后端与命令行入口
+# 交互式向导（依次询问是否安装 LibreOffice 与离线 CSC 模型，默认均跳过）
+python3 scripts/deploy_setup.py
+
+# 非交互最小化安装（不安装 LibreOffice 与离线 CSC 模型）
+python3 scripts/deploy_setup.py --without-libreoffice --without-csc --data-dir ./data
+```
+
+### 方式 B：手动最小化安装
+
+```bash
+# 1. 安装核心后端与命令行入口（如需离线 CSC 可额外执行 pip install -e ".[csc]"）
 pip install -e .
 
 # 2. 构建前端生产静态包（零外链 CDN）
 cd frontend && npm install && npm run build && cd ..
-
-# 3. 启动本地服务（纯离线涉密环境可追加 --offline-only）
-report-workbench --host 127.0.0.1 --port 8000 --data-dir ./data
 ```
 
-启动后在浏览器打开 `http://127.0.0.1:8000` 即可使用。
+### 启动服务
 
-## 目录说明
+```bash
+# 标准模式（启动后访问 http://127.0.0.1:8000）
+report-workbench --host 127.0.0.1 --port 8000 --data-dir ./data
+
+# 涉密纯离线模式（强制拦截一切大模型调用与测试）
+report-workbench --offline-only --port 8000 --data-dir ./data
+
+# 验证当前版本（预期输出：report-workbench 1.1.1）
+report-workbench --version
+```
+
+## 目录结构
 
 ```text
 WordCheck/
-├── README.md        # 项目简介（本文件）
-├── CHANGELOG.md     # 版本更新日志（遵循 Keep a Changelog & SemVer）
-├── LICENSE          # MIT 开源许可证
-├── pyproject.toml   # Python 依赖与 report-workbench CLI 入口
-├── backend/         # FastAPI 后端服务、三层审校引擎与自动化测试
-├── frontend/        # React 19 + TypeScript + Vite Web 工作台前端
+├── README.md              # 项目简介与快速开始（本文件）
+├── CHANGELOG.md           # 版本更新日志（遵循 Keep a Changelog & SemVer）
+├── LICENSE                # MIT 开源许可证
+├── pyproject.toml         # Python 依赖、可选 [csc] 依赖与 report-workbench CLI 入口
+├── backend/               # FastAPI 后端服务、多层审校引擎、文档解析回写与自动化测试
+├── frontend/              # React 19 + TypeScript + Vite 三模式工作台前端与单测
+├── scripts/
+│   ├── deploy_setup.py    # 交互式/非交互式部署向导（可选 LibreOffice & 离线 CSC）
+│   └── prepare_csc_model.py # MacBERT4CSC ONNX 模型在线导出与离线 SHA-256 校验脚本
 └── docs/
-    └── USAGE.md     # 详细使用手册（CLI 参数、大模型接入、导出对照与测试）
+    └── USAGE.md           # 完整使用手册（离线模型准备、CLI/环境变量、反代与排查）
 ```
 
 ## 更多文档
 
-- 详细 CLI 参数、环境变量、Ollama/云端大模型接入示例、导出模式对照与测试命令：请查看 `docs/USAGE.md`
-- 版本演进记录：请查看 `CHANGELOG.md`
+- 完整部署向导、离线 CSC 模型准备、全量 CLI/环境变量对照、Ollama/云端大模型接入与 Nginx 反向代理配置：[docs/USAGE.md](docs/USAGE.md)
+- 版本演进与变更记录：[CHANGELOG.md](CHANGELOG.md)
 
 ## 开源协议
 

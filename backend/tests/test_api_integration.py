@@ -71,7 +71,7 @@ def test_health_and_end_to_end_upload_sse_edit_export(tmp_path: Path) -> None:
     assert health_resp.status_code == 200
     health = health_resp.json()
     assert health["status"] == "ok"
-    assert health["version"] == "1.0.0"
+    assert health["version"] == "1.1.1"
     assert health["offline_only"] is False
     assert health["lan_llm_only"] is False
     assert health["max_upload_bytes"] == 20 * 1024 * 1024

@@ -5,6 +5,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 
 import ahocorasick
 import jieba
@@ -21,27 +22,34 @@ _VERSION_RE = re.compile(r"^[vV]\d+(?:\.\d+)+$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?:[。！？；!?;\n]+|(?<!\d)\.(?!\d))")
 
-# Branch 1: Technical standards (GB/T 28181-2022, ISO 9001, IEC 61850, IEEE 802.11, etc.)
-# Branch 2: Hyphenated/slashed/dotted-numeric tech models & protocols (RS-485, TCP/IP, Wi-Fi,
-#           HTTP/1.1), cellular generations (5G), acronyms (API, PLC), CamelCase (PostgreSQL),
-#           and standalone English technical terms (Kubernetes).
-_TECH_ALNUM_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?:GB/T|GB/Z|GB|ISO/IEC|ISO|IEC|IEEE|RFC|DL/T|YD/T|JB/T|SJ/T|QC/T|HG/T|NB/T|SH/T|"
-    r"GJB|ANSI(?:/[A-Z]+)?|TIA|EN|DIN|UL|ASTM|ITU-T)"
-    r"\s*[0-9]+(?:[.\-/][A-Za-z0-9]+)*"
-    r"(?![A-Za-z0-9])"
-    r"|"
-    r"(?<![A-Za-z0-9.])"
-    r"(?:"
-    r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+|\.[0-9]+)+"
-    r"|[3456]G"
-    r"|[A-Z][A-Z0-9]{1,15}"
-    r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
-    r"|[A-Za-z]{3,24}"
-    r")"
-    r"(?![A-Za-z0-9]|\.[A-Za-z])"
-)
+
+@lru_cache(maxsize=1)
+def _get_tech_alnum_re() -> re.Pattern[str]:
+    """Lazily compile the technical alnum/standard regex to avoid circular imports with app.engine.
+
+    Branch 1: Technical standards (GB/T 28181-2022, GBZ 331-2024, WS/T 754-2020, ISO 9001, etc.)
+    Branch 2: Hyphenated/slashed/dotted-numeric tech models & protocols (RS-485, TCP/IP, Wi-Fi,
+              HTTP/1.1), cellular generations (5G), acronyms (API, PLC), CamelCase (PostgreSQL),
+              and standalone English technical terms (Kubernetes).
+    """
+    from app.engine.standard_prefixes import STANDARD_CODE_PREFIX_REGEX_ALT
+
+    return re.compile(
+        r"(?<![A-Za-z0-9])"
+        rf"(?:{STANDARD_CODE_PREFIX_REGEX_ALT})"
+        r"\s*[0-9]+(?:[.\-/][A-Za-z0-9]+)*"
+        r"(?![A-Za-z0-9])"
+        r"|"
+        r"(?<![A-Za-z0-9.])"
+        r"(?:"
+        r"[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+|\.[0-9]+)+"
+        r"|[3456]G"
+        r"|[A-Z][A-Z0-9]{1,15}"
+        r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
+        r"|[A-Za-z]{3,24}"
+        r")"
+        r"(?![A-Za-z0-9]|\.[A-Za-z])"
+    )
 
 _EN_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -149,10 +157,11 @@ def _strip_urls_and_emails(text: str) -> str:
 
 
 def _extract_alnum_terms(texts: list[str], min_freq: int) -> dict[str, int]:
+    tech_alnum_re = _get_tech_alnum_re()
     counts: Counter[str] = Counter()
     for text in texts:
         cleaned = _strip_urls_and_emails(text)
-        for match in _TECH_ALNUM_RE.finditer(cleaned):
+        for match in tech_alnum_re.finditer(cleaned):
             raw = _WHITESPACE_RE.sub(" ", match.group(0).strip())
             if len(raw) < 2:
                 continue

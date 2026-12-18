@@ -84,6 +84,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional static SPA directory (defaults to frontend/dist when present)",
     )
     parser.add_argument(
+        "--no-libreoffice-preview",
+        dest="enable_libreoffice_preview",
+        action="store_false",
+        default=_env_bool("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW", True, parser),
+        help=(
+            "Disable optional LibreOffice 1:1 PDF preview probing and conversion "
+            "(env: WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW)"
+        ),
+    )
+    parser.add_argument(
+        "--libreoffice-bin",
+        default=os.environ.get("WORKBENCH_LIBREOFFICE_BIN") or None,
+        help="Optional explicit path to LibreOffice soffice executable (env: WORKBENCH_LIBREOFFICE_BIN)",
+    )
+    parser.add_argument(
+        "--libreoffice-timeout",
+        type=int,
+        default=_env_int("WORKBENCH_LIBREOFFICE_TIMEOUT", 60, parser),
+        help="Timeout in seconds for LibreOffice 1:1 PDF conversion (default: 60, env: WORKBENCH_LIBREOFFICE_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--disable-csc",
+        dest="csc_enabled",
+        action="store_false",
+        default=_env_bool("WORKBENCH_CSC_ENABLED", True, parser),
+        help=(
+            "Disable optional local offline ONNX MacBERT4CSC homophone checker "
+            "(env: WORKBENCH_CSC_ENABLED)"
+        ),
+    )
+    parser.add_argument(
+        "--csc-model-dir",
+        default=os.environ.get("WORKBENCH_CSC_MODEL_DIR") or None,
+        help=(
+            "Optional local directory containing MacBERT4CSC ONNX weights and tokenizer "
+            "(default: <data-dir>/models/macbert4csc, env: WORKBENCH_CSC_MODEL_DIR)"
+        ),
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
@@ -98,13 +137,21 @@ def parse_cli_args(argv: Sequence[str] | None = None) -> tuple[RuntimeConfig, st
         parser.error("--max-upload-mb must be a positive integer")
     if not (1 <= args.port <= 65535):
         parser.error("--port must be between 1 and 65535")
+    if args.libreoffice_timeout <= 0:
+        parser.error("--libreoffice-timeout must be a positive integer")
 
+    csc_model_dir_raw = args.csc_model_dir.strip() if isinstance(args.csc_model_dir, str) else None
     cfg = RuntimeConfig(
         data_dir=Path(args.data_dir),
         offline_only=bool(args.offline_only),
         lan_llm_only=bool(args.lan_llm_only),
         max_upload_bytes=int(args.max_upload_mb) * 1024 * 1024,
         static_dir=Path(args.static_dir) if args.static_dir else None,
+        enable_libreoffice_preview=bool(args.enable_libreoffice_preview),
+        libreoffice_bin=args.libreoffice_bin,
+        libreoffice_timeout_sec=int(args.libreoffice_timeout),
+        csc_enabled=bool(args.csc_enabled),
+        csc_model_dir=Path(csc_model_dir_raw) if csc_model_dir_raw else None,
     )
     return cfg, str(args.host), int(args.port)
 

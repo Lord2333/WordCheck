@@ -23,7 +23,7 @@ from tests.helpers import make_block, make_issue
 
 
 def test_version_and_defaults(tmp_path):
-    assert app.__version__ == "1.0.0"
+    assert app.__version__ == "1.1.1"
     cfg = RuntimeConfig(data_dir=tmp_path)
     assert cfg.max_upload_bytes == 20 * 1024 * 1024
     assert cfg.offline_only is False and cfg.lan_llm_only is False
@@ -158,6 +158,74 @@ def test_schema_bootstrap_and_seed_idempotent(tmp_path):
             "ops@sub.example.org",
         ]
         assert re.findall(email_pat, "Ignore alice@corp.com-test and a@b.com.123.") == []
+
+
+def test_builtin_ipv4_constant_and_legacy_db_upgrade_preserves_user_rules(tmp_path):
+    from app.db.database import BUILTIN_IPV4_PATTERN
+    from app.engine.desensitizer import Desensitizer
+
+    db = Database(tmp_path / "legacy_workbench.db")
+    db.init_schema()
+
+    with db.connect() as conn:
+        seeded = conn.execute(
+            "SELECT pattern, category, is_active FROM desensitize_rules WHERE id='builtin_ipv4'"
+        ).fetchone()
+        assert seeded is not None
+        assert seeded["pattern"] == BUILTIN_IPV4_PATTERN
+        assert seeded["category"] == "IP"
+        assert seeded["is_active"] == 1
+
+        # Simulate an older DB storing a legacy IPv4 regex before upgrade
+        legacy_pattern = r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
+        conn.execute(
+            "UPDATE desensitize_rules SET pattern = ? WHERE id = 'builtin_ipv4'",
+            (legacy_pattern,),
+        )
+        # Also add a user-defined custom IP regex rule
+        conn.execute(
+            """
+            INSERT INTO desensitize_rules (id, name, match_type, pattern, category, is_active)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("custom_user_ip", "自定义内网段", "regex", r"10\.99\.\d+\.\d+", "IP", 1),
+        )
+
+    # Re-running init_schema() on upgrade MUST NOT overwrite user/legacy builtin_ipv4 or custom rules
+    db.init_schema()
+    with db.connect() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, name, match_type, pattern, category, is_active "
+                "FROM desensitize_rules ORDER BY id"
+            ).fetchall()
+        ]
+
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["builtin_ipv4"]["pattern"] == legacy_pattern
+    assert by_id["custom_user_ip"]["pattern"] == r"10\.99\.\d+\.\d+"
+
+    # Even with the legacy DB regex untouched, Desensitizer skips 4-level section numbers
+    # while masking real IPv4 addresses cleanly.
+    ds = Desensitizer.from_dicts(rows).create_session()
+    assert ds.mask_text("1.2.4.1 警示标识与个体防护类") == "1.2.4.1 警示标识与个体防护类"
+    assert ds.mask_text("详见 1.8.4.3 相关规定") == "详见 1.8.4.3 相关规定"
+    masked = ds.mask_text("服务器 IP 1.2.4.1 与 192.168.10.25 以及 10.99.1.5 连通")
+    assert "1.2.4.1" not in masked and "192.168.10.25" not in masked and "10.99.1.5" not in masked
+    assert ds.restore_text(masked) == "服务器 IP 1.2.4.1 与 192.168.10.25 以及 10.99.1.5 连通"
+
+    # Disabling builtin_ipv4 must also survive re-running init_schema()
+    with db.connect() as conn:
+        conn.execute("UPDATE desensitize_rules SET is_active = 0 WHERE id = 'builtin_ipv4'")
+    db.init_schema()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT pattern, is_active FROM desensitize_rules WHERE id = 'builtin_ipv4'"
+        ).fetchone()
+    assert row is not None
+    assert row["pattern"] == legacy_pattern
+    assert row["is_active"] == 0
 
 
 def test_schema_columns_constraints_and_feedback_fk(tmp_db):
@@ -321,8 +389,91 @@ def test_domain_schemas_and_test_helpers():
     assert op.trigger_issue_id is None and op.session_id == ""
 
     status = RuntimeStatus()
-    assert status.status == "ok" and status.version == "1.0.0"
+    assert status.status == "ok" and status.version == "1.1.1"
     assert status.max_upload_bytes == 20 * 1024 * 1024
+    assert status.libreoffice_available is False
+    assert status.libreoffice_version is None
+
+
+def test_libreoffice_config_defaults_validation_and_cli_env_flags(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    from app.__main__ import parse_cli_args
+
+    cfg = RuntimeConfig(data_dir=tmp_path)
+    assert cfg.enable_libreoffice_preview is True
+    assert cfg.libreoffice_bin is None
+    assert cfg.libreoffice_timeout_sec == 60
+
+    cfg_blank_bin = RuntimeConfig(data_dir=tmp_path, libreoffice_bin="   ")
+    assert cfg_blank_bin.libreoffice_bin is None
+
+    with pytest.raises(ValueError, match="libreoffice_timeout_sec"):
+        RuntimeConfig(data_dir=tmp_path, libreoffice_timeout_sec=0)
+
+    for key in (
+        "WORKBENCH_DATA_DIR",
+        "WORKBENCH_OFFLINE_ONLY",
+        "WORKBENCH_LAN_LLM_ONLY",
+        "WORKBENCH_MAX_UPLOAD_MB",
+        "WORKBENCH_STATIC_DIR",
+        "WORKBENCH_HOST",
+        "WORKBENCH_PORT",
+        "WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW",
+        "WORKBENCH_LIBREOFFICE_BIN",
+        "WORKBENCH_LIBREOFFICE_TIMEOUT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg_default, _, _ = parse_cli_args([])
+    assert cfg_default.enable_libreoffice_preview is True
+    assert cfg_default.libreoffice_bin is None
+    assert cfg_default.libreoffice_timeout_sec == 60
+
+    # --no-libreoffice-preview CLI flag disables LibreOffice preview
+    cfg_no_lo, _, _ = parse_cli_args(["--no-libreoffice-preview"])
+    assert cfg_no_lo.enable_libreoffice_preview is False
+
+    # Env vars configure binary, timeout, and disable flag
+    monkeypatch.setenv("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW", "0")
+    monkeypatch.setenv("WORKBENCH_LIBREOFFICE_BIN", "/opt/lo/bin/soffice")
+    monkeypatch.setenv("WORKBENCH_LIBREOFFICE_TIMEOUT", "90")
+    cfg_env, _, _ = parse_cli_args([])
+    assert cfg_env.enable_libreoffice_preview is False
+    assert cfg_env.libreoffice_bin == "/opt/lo/bin/soffice"
+    assert cfg_env.libreoffice_timeout_sec == 90
+
+    # CLI flags override env vars
+    monkeypatch.setenv("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW", "1")
+    cfg_cli, _, _ = parse_cli_args(
+        [
+            "--no-libreoffice-preview",
+            "--libreoffice-bin",
+            "/usr/local/bin/soffice",
+            "--libreoffice-timeout",
+            "45",
+        ]
+    )
+    assert cfg_cli.enable_libreoffice_preview is False
+    assert cfg_cli.libreoffice_bin == "/usr/local/bin/soffice"
+    assert cfg_cli.libreoffice_timeout_sec == 45
+
+    # Fail-fast on invalid boolean/integer env values and non-positive timeout
+    monkeypatch.setenv("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW", "maybe")
+    with pytest.raises(SystemExit) as exc_bool:
+        parse_cli_args([])
+    assert exc_bool.value.code == 2
+
+    monkeypatch.setenv("WORKBENCH_ENABLE_LIBREOFFICE_PREVIEW", "1")
+    monkeypatch.setenv("WORKBENCH_LIBREOFFICE_TIMEOUT", "abc")
+    with pytest.raises(SystemExit) as exc_int:
+        parse_cli_args([])
+    assert exc_int.value.code == 2
+
+    monkeypatch.setenv("WORKBENCH_LIBREOFFICE_TIMEOUT", "60")
+    with pytest.raises(SystemExit) as exc_zero:
+        parse_cli_args(["--libreoffice-timeout", "0"])
+    assert exc_zero.value.code == 2
 
 
 @pytest.mark.anyio

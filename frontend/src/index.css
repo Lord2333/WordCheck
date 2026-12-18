@@ -111,3 +111,53 @@
 .workbench-scroll::-webkit-scrollbar-thumb:hover {
   background-color: rgba(100, 116, 139, 0.65);
 }
+
+/* DocxOriginalPane: A4 original paper layout & long-document scroll optimization */
+.docx-original-canvas .docx-wrapper {
+  background: transparent;
+  padding: 20px 16px 32px;
+  display: flex;
+  flex-flow: column;
+  align-items: center;
+  align-items: safe center;
+}
+
+.docx-original-canvas .docx-wrapper > section.docx {
+  background: #ffffff;
+  border: 1px solid rgba(203, 213, 225, 0.9);
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.08),
+    0 8px 24px rgba(15, 23, 42, 0.06);
+  margin-bottom: 24px;
+  overflow-x: auto;
+  overflow-y: visible;
+}
+
+.docx-original-canvas .docx-wrapper > section.docx > article {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.docx-original-canvas .docx-wrapper > section.docx table {
+  max-width: none;
+}
+
+.docx-original-canvas .docx-wrapper > section.docx td,
+.docx-original-canvas .docx-wrapper > section.docx th {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.docx-original-canvas [data-block-id]:not([data-issue-highlight="true"]) {
+  border-radius: 3px;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.docx-original-canvas [data-block-id]:not([data-issue-highlight="true"]):hover {
+  background-color: rgba(241, 245, 249, 0.55);
+}
+
+.docx-original-canvas .issue-underline {
+  text-underline-position: under;
+}
+

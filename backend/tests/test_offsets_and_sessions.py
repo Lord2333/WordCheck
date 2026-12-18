@@ -1613,5 +1613,129 @@ async def test_sse_stream_endpoint_early_disconnect_cancels_review_and_workers(t
     assert svc.get_session_detail(sess["id"])["status"] == "cancelled"
 
 
+def test_batch_accept_excludes_confused_concept_and_heuristic_lexicon_rules(
+    tmp_db: Database, tmp_path: Path
+):
+    """Task 2 & Review Focus #5: batch_accept_high_confidence accepts only deterministic rules,
+    corroborated hybrid issues, and dual-evidence (>= 0.90) real-word homophones while leaving
+    confused_concept and single-source heuristic rules pending and in skipped_issue_ids."""
+    from app.services.session_service import (
+        _BATCH_EXCLUDED_CATEGORIES,
+        _BATCH_EXCLUDED_RULE_CODES,
+        is_issue_batch_acceptable,
+    )
 
+    assert "confused_concept" in _BATCH_EXCLUDED_CATEGORIES
+    assert {
+        "lexicon_indoc_homophone",
+        "lexicon_indoc_fuzzy_pinyin",
+        "lexicon_fuzzy_pinyin",
+        "lexicon_edit_distance",
+        "offline_csc_homophone",
+    }.issubset(_BATCH_EXCLUDED_RULE_CODES)
 
+    cfg = RuntimeConfig(data_dir=tmp_path)
+    svc = SessionService(tmp_db, cfg)
+
+    text = (
+        "压力500Mpa,采用部暑架构、微服组件和电极屠夫工艺；"
+        "并发概念、堆用叹测器、堆用堂测器、部素架构、微服组健、测试错字及单证神志保留。"
+    )
+    sess = svc.create_session_from_upload(text.encode("utf-8"), "batch_contract.txt")
+    detail = svc.get_session_detail(sess["id"])
+    b0_id = detail["blocks"][0]["block_id"]
+
+    # Helper to compute exact non-overlapping offsets inside `text`.
+    def _span(needle: str) -> tuple[int, int]:
+        s = text.index(needle)
+        return s, s + len(needle)
+
+    issue_specs = [
+        # --- MUST BE ACCEPTED (5 deterministic / corroborated / dual-evidence items) ---
+        ("iss_unit", "Mpa", "MPa", "unit", "error", "hard_rule", 0.95, "unit_casing"),
+        ("iss_punct", ",", "，", "punctuation", "warning", "hard_rule", 0.92, "ascii_punct_in_zh"),
+        ("iss_domain_typo", "部暑", "部署", "typo", "error", "lexicon", 0.98, "domain_confusion_typo"),
+        ("iss_hybrid", "微服组件", "微服务组件", "typo", "error", "hybrid", 0.96, "lexicon_indoc_homophone,llm_review"),
+        ("iss_rw_dual", "屠夫", "涂敷", "typo", "warning", "lexicon", 0.90, "lexicon_real_word_homophone"),
+        # --- MUST BE EXCLUDED (stay pending + appear in skipped_issue_ids) ---
+        ("iss_confused", "并发", "并行", "confused_concept", "warning", "lexicon", 0.88, "domain_confused_concept"),
+        ("iss_indoc_homo", "堆用叹测器", "堆用探测器", "typo", "warning", "lexicon", 0.82, "lexicon_indoc_homophone"),
+        ("iss_indoc_homo_hi", "堆用堂测器", "堆用探测器", "typo", "warning", "lexicon", 0.90, "lexicon_indoc_fuzzy_pinyin"),
+        ("iss_fuzzy_hi", "部素架构", "部署架构", "typo", "warning", "lexicon", 0.86, "lexicon_fuzzy_pinyin"),
+        ("iss_edit_dist", "微服组健", "微服务组件", "typo", "warning", "lexicon", 0.88, "lexicon_edit_distance"),
+        ("iss_csc", "错字", "措辞", "typo", "warning", "lexicon", 0.92, "offline_csc_homophone"),
+        ("iss_rw_single", "神志", "甚至", "typo", "warning", "lexicon", 0.86, "lexicon_real_word_homophone"),
+    ]
+
+    with tmp_db.connect() as conn:
+        for iss_id, orig, sugg, cat, sev, src, conf, rcode in issue_specs:
+            s, e = _span(orig)
+            conn.execute(
+                """
+                INSERT INTO review_issues (
+                    issue_id, session_id, block_id, start_offset, end_offset,
+                    orig_start_offset, orig_end_offset, original_text, suggested_text,
+                    category, severity, source, reason, status, is_paragraph_level,
+                    confidence, rule_code
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                """,
+                (iss_id, sess["id"], b0_id, s, e, s, e, orig, sugg, cat, sev, src, "测试", conf, rcode),
+            )
+
+    # Verify direct predicate matches batch execution expectations 1:1
+    before_detail = svc.get_session_detail(sess["id"])
+    from app.models.schemas import DocumentBlock, ReviewIssue
+
+    blk_obj = DocumentBlock.model_validate(before_detail["blocks"][0])
+    issues_by_id = {
+        i["issue_id"]: ReviewIssue.model_validate(i) for i in before_detail["issues"]
+    }
+    expected_accepted = {
+        "iss_unit",
+        "iss_punct",
+        "iss_domain_typo",
+        "iss_hybrid",
+        "iss_rw_dual",
+    }
+    expected_skipped = {
+        "iss_confused",
+        "iss_indoc_homo",
+        "iss_indoc_homo_hi",
+        "iss_fuzzy_hi",
+        "iss_edit_dist",
+        "iss_csc",
+        "iss_rw_single",
+    }
+    for iss_id in expected_accepted:
+        assert is_issue_batch_acceptable(issues_by_id[iss_id], blk_obj, 0.85) is True
+    for iss_id in expected_skipped:
+        assert is_issue_batch_acceptable(issues_by_id[iss_id], blk_obj, 0.85) is False
+
+    # Read-only block & protected-span overlap are also rejected by predicate
+    ro_blk = blk_obj.model_copy(update={"editable": False})
+    assert is_issue_batch_acceptable(issues_by_id["iss_unit"], ro_blk, 0.85) is False
+    unit_iss = issues_by_id["iss_unit"]
+    prot_blk = blk_obj.model_copy(
+        update={"protected_spans": [ProtectedSpan(start=unit_iss.start_offset, end=unit_iss.end_offset, kind="field")]}
+    )
+    assert is_issue_batch_acceptable(unit_iss, prot_blk, 0.85) is False
+
+    # Execute batch accept and verify DB mutations
+    res = svc.batch_accept_high_confidence(sess["id"], min_confidence=0.85)
+    assert res["accepted_count"] == len(expected_accepted)
+    assert set(res["accepted_issue_ids"]) == expected_accepted
+    assert set(res["skipped_issue_ids"]) == expected_skipped
+
+    after_detail = svc.get_session_detail(sess["id"])
+    status_by_id = {i["issue_id"]: i["status"] for i in after_detail["issues"]}
+    for iss_id in expected_accepted:
+        assert status_by_id[iss_id] == "accepted"
+    for iss_id in expected_skipped:
+        assert status_by_id[iss_id] == "pending"
+
+    final_text = after_detail["blocks"][0]["text"]
+    assert final_text == (
+        "压力500MPa，采用部署架构、微服务组件和电极涂敷工艺；"
+        "并发概念、堆用叹测器、堆用堂测器、部素架构、微服组健、测试错字及单证神志保留。"
+    )

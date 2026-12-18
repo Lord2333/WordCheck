@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
-from pathlib import Path
+import posixpath
 import sqlite3
 import tempfile
-from typing import Any, Literal
 import uuid
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any, Literal
 
-from app.config import RuntimeConfig
+from app.config import RuntimeConfig, _validate_path_segment
 from app.corpus.repository import CorpusRepository, ProfileRepository
 from app.db.database import Database
+from app.documents.docx_parser import guess_media_content_type
+from app.documents.docx_preview_prep import build_preview_docx
 from app.documents.docx_writer import (
     export_commented_edited_docx,
     export_commented_original_docx,
     export_modified_docx,
+)
+from app.documents.libreoffice_converter import (
+    LibreOfficeConverter,
+    LibreOfficeUnavailableError,
 )
 from app.documents.summary_exporter import (
     export_modified_plain_text,
@@ -22,6 +33,7 @@ from app.documents.summary_exporter import (
     export_summary_xlsx,
 )
 from app.documents.text_pdf_parser import UnsupportedFormatError, parse_document
+from app.engine.csc_checker import CscChecker
 from app.engine.hard_rules import HardRulesChecker
 from app.engine.lexicon_checker import LexiconChecker
 from app.engine.merger import merge_issues
@@ -50,11 +62,74 @@ ExportMode = Literal[
 ]
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+PDF_MEDIA_TYPE = "application/pdf"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 MD_MEDIA_TYPE = "text/markdown; charset=utf-8"
 TXT_MEDIA_TYPE = "text/plain; charset=utf-8"
 
 _BATCH_ACCEPTABLE_SOURCES: frozenset[str] = frozenset({"lexicon", "hard_rule", "hybrid"})
+_BATCH_EXCLUDED_CATEGORIES: frozenset[str] = frozenset({"confused_concept"})
+_BATCH_EXCLUDED_RULE_CODES: frozenset[str] = frozenset(
+    {
+        "lexicon_indoc_homophone",
+        "lexicon_indoc_fuzzy_pinyin",
+        "lexicon_fuzzy_pinyin",
+        "lexicon_edit_distance",
+        "offline_csc_homophone",
+    }
+)
+_BATCH_REAL_WORD_MIN_CONFIDENCE: float = 0.90
+_MAX_PREVIEW_CACHE_FILES = 8
+
+
+def is_issue_batch_acceptable(
+    issue: ReviewIssue,
+    block: DocumentBlock | None,
+    min_confidence: float = 0.85,
+) -> bool:
+    """Return True if ``issue`` satisfies the batch-accept safety contract.
+
+    Mirrors frontend ``isIssueBatchAcceptable`` 1:1 across ``status``, ``is_paragraph_level``,
+    ``suggested_text``, ``block.editable``, ``source``, ``category``, ``rule_code``,
+    ``confidence``, dual-evidence ``lexicon_real_word_homophone >= 0.90``, and protected spans.
+    """
+    if issue.status != "pending":
+        return False
+    if issue.is_paragraph_level:
+        return False
+    if not issue.suggested_text or issue.original_text == issue.suggested_text:
+        return False
+    if block is None or not block.editable:
+        return False
+    if issue.source not in _BATCH_ACCEPTABLE_SOURCES:
+        return False
+    if issue.category in _BATCH_EXCLUDED_CATEGORIES:
+        return False
+
+    rule_code = (issue.rule_code or "").strip()
+    if rule_code in _BATCH_EXCLUDED_RULE_CODES:
+        return False
+    raw_codes = [c.strip() for c in rule_code.split(",") if c.strip()]
+    if (
+        raw_codes
+        and issue.source != "hybrid"
+        and all(c in _BATCH_EXCLUDED_RULE_CODES for c in raw_codes)
+    ):
+        return False
+
+    if issue.confidence < min_confidence:
+        return False
+    if (
+        rule_code == "lexicon_real_word_homophone"
+        and issue.confidence < max(min_confidence, _BATCH_REAL_WORD_MIN_CONFIDENCE)
+    ):
+        return False
+
+    for ps in block.protected_spans:
+        if ps.start < ps.end and issue.start_offset < ps.end and issue.end_offset > ps.start:
+            return False
+
+    return True
 
 
 class UploadTooLargeError(ValueError):
@@ -387,12 +462,77 @@ def _draft_to_review_issue(
     )
 
 
+def _load_head_edit_op_id(
+    conn: sqlite3.Connection,
+    session_id: str,
+    edit_cursor: int,
+) -> str:
+    if edit_cursor <= 0:
+        return "root"
+    row = conn.execute(
+        "SELECT op_id FROM review_edits WHERE session_id = ? AND seq_no = ?",
+        (session_id, edit_cursor),
+    ).fetchone()
+    if row is not None and row["op_id"]:
+        return str(row["op_id"])
+    return f"seq{edit_cursor}"
+
+
+def _preview_state_hash(
+    edit_cursor: int,
+    head_op_id: str,
+    blocks: list[DocumentBlock],
+    *,
+    extra: str = "",
+) -> str:
+    h = hashlib.sha256()
+    h.update(f"c={edit_cursor}\x00op={head_op_id}\x00x={extra}\x00".encode())
+    for blk in blocks:
+        h.update(blk.block_id.encode())
+        h.update(b"\x1f")
+        h.update(blk.text.encode())
+        h.update(b"\x1e")
+    return h.hexdigest()[:16]
+
+
+def _prune_preview_cache(
+    cache_dir: Path,
+    suffix: str,
+    keep_path: Path,
+    max_files: int = _MAX_PREVIEW_CACHE_FILES,
+) -> None:
+    try:
+        candidates = [
+            p
+            for p in cache_dir.glob(f"*{suffix}")
+            if p.is_file() and p != keep_path
+        ]
+        if len(candidates) + 1 <= max_files:
+            return
+        candidates.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        for stale in candidates[max_files - 1 :]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 class SessionService:
     """Lifecycle, persistence, block editing, Undo/Redo, feedback, and export service."""
 
-    def __init__(self, db: Database, config: RuntimeConfig) -> None:
+    def __init__(
+        self,
+        db: Database,
+        config: RuntimeConfig,
+        libreoffice_converter: LibreOfficeConverter | None = None,
+        csc_checker: CscChecker | None = None,
+    ) -> None:
         self.db = db
         self.config = config
+        self.libreoffice_converter = libreoffice_converter
+        self.csc_checker = csc_checker
         self._corpus_repo = CorpusRepository(db)
         self._profile_repo = ProfileRepository(db)
 
@@ -906,26 +1046,12 @@ class SessionService:
                     if iss.status != "pending":
                         continue
                     if (
-                        iss.is_paragraph_level
-                        or iss.source not in _BATCH_ACCEPTABLE_SOURCES
-                        or iss.confidence < min_confidence
-                        or not iss.suggested_text
-                        or iss.original_text == iss.suggested_text
-                        or not blk.editable
+                        not is_issue_batch_acceptable(iss, blk, min_confidence=min_confidence)
                         or iss.start_offset < 0
                         or iss.end_offset <= iss.start_offset
                         or iss.end_offset > len(blk.text)
                         or blk.text[iss.start_offset : iss.end_offset] != iss.original_text
                     ):
-                        skipped_issue_ids.append(iss.issue_id)
-                        continue
-                    overlaps_protected = any(
-                        ps.start < ps.end
-                        and iss.start_offset < ps.end
-                        and iss.end_offset > ps.start
-                        for ps in blk.protected_spans
-                    )
-                    if overlaps_protected:
                         skipped_issue_ids.append(iss.issue_id)
                         continue
                     candidates.append(iss)
@@ -1163,19 +1289,44 @@ class SessionService:
             profile = self._profile_repo.get_profile("default")
 
         tag_ids = list(profile.get("tag_ids") or [])
-        canonical_terms: set[str] = set()
-        if tag_ids:
-            terms = self._corpus_repo.list_terms(tag_ids=tag_ids, active_only=True)
-            canonical_terms = {t["term"] for t in terms if t.get("term")}
+        active_terms: list[dict[str, Any]] = (
+            self._corpus_repo.list_terms(tag_ids=tag_ids, active_only=True)
+            if tag_ids
+            else []
+        )
+        canonical_terms: set[str] = {t["term"] for t in active_terms if t.get("term")}
 
-        l1_drafts = LexiconChecker(self.db).check([target_block], profile_id=profile["id"])
+        l1_drafts = LexiconChecker(self.db).check(
+            all_blocks,
+            profile_id=profile["id"],
+            target_block_ids={block_id},
+        )
+        csc_drafts: list[DraftIssue] = []
+        if self.csc_checker is not None and self.csc_checker.is_ready():
+            whitelist_terms = {
+                t["term"]
+                for t in active_terms
+                if t.get("term") and t.get("term_type") == "whitelist"
+            }
+            protected_terms = {
+                t["term"]
+                for t in active_terms
+                if t.get("term")
+                and t.get("term_type") in ("auto_mined", "manual_standard")
+            }
+            csc_drafts = self.csc_checker.check(
+                all_blocks,
+                whitelist_terms=whitelist_terms,
+                protected_terms=protected_terms,
+                target_block_ids={block_id},
+            )
         l2_all_drafts = HardRulesChecker().check(
             all_blocks,
             enabled_rules=profile.get("enabled_rules"),
             canonical_terms=canonical_terms,
         )
         l2_block_drafts = [d for d in l2_all_drafts if d.block_id == block_id]
-        merged_drafts = merge_issues(l1_drafts + l2_block_drafts)
+        merged_drafts = merge_issues(l1_drafts + csc_drafts + l2_block_drafts)
 
         with self.db.connect() as conn:
             existing_issues = _load_block_issues(conn, session_id, block_id)
@@ -1482,3 +1633,154 @@ class SessionService:
             return rendered_md.encode("utf-8"), f"{stem}_审校意见汇总.md", MD_MEDIA_TYPE
 
         raise ValueError(f"Unsupported export mode: {mode!r}")
+
+    # ------------------------------------------------------------------
+    # Media Assets
+    # ------------------------------------------------------------------
+    def read_session_media(self, session_id: str, media_name: str) -> tuple[bytes, str]:
+        _validate_path_segment(media_name, "media_name", allow_edge_spaces=False)
+        if ".." in media_name:
+            raise ValueError("media_name must not contain '..'")
+
+        member_name = f"word/media/{media_name}"
+        if posixpath.normpath(member_name) != member_name:
+            raise ValueError("media_name resolves outside word/media/")
+
+        with self.db.connect() as conn:
+            session_row = _load_session_row(conn, session_id)
+
+        file_format = str(session_row["file_format"])
+        if file_format != "docx":
+            raise UnsupportedFormatError(
+                f"媒体资源预览仅支持 .docx 文档，当前会话格式为 .{file_format}。"
+            )
+
+        source_path = Path(session_row["source_path"])
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Source .docx file not found: {source_path}")
+
+        try:
+            with zipfile.ZipFile(source_path, "r") as zf:
+                try:
+                    info = zf.getinfo(member_name)
+                except KeyError as exc:
+                    raise FileNotFoundError(
+                        f"Media asset {media_name!r} not found in session {session_id!r}"
+                    ) from exc
+                if info.is_dir():
+                    raise FileNotFoundError(
+                        f"Media asset {media_name!r} not found in session {session_id!r}"
+                    )
+                data = zf.read(info)
+        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+            raise UnsupportedFormatError(
+                "无法读取该会话原 .docx 中的媒体资源：文件可能已损坏。"
+            ) from exc
+
+        content_type, _ = guess_media_content_type(media_name)
+        return data, content_type
+
+    # ------------------------------------------------------------------
+    # Preview Streams (.docx VML-normalized & optional 1:1 .pdf)
+    # ------------------------------------------------------------------
+    def _load_preview_snapshot(
+        self,
+        session_id: str,
+    ) -> tuple[str, Path, int, str, list[DocumentBlock]]:
+        with self.db.connect() as conn:
+            session_row = _load_session_row(conn, session_id)
+            file_format = str(session_row["file_format"])
+            source_path = Path(session_row["source_path"])
+            edit_cursor = int(session_row["edit_cursor"])
+            if file_format != "docx":
+                return file_format, source_path, edit_cursor, "root", []
+            head_op_id = _load_head_edit_op_id(conn, session_id, edit_cursor)
+            blocks = _load_session_blocks(conn, session_id)
+        return file_format, source_path, edit_cursor, head_op_id, blocks
+
+    def _preview_cache_dir(self, session_id: str) -> Path:
+        _validate_path_segment(session_id, "session_id", allow_edge_spaces=False)
+        self.config.ensure_dirs()
+        return self.config.exports_dir / session_id / "preview_cache"
+
+    def get_preview_docx(
+        self,
+        session_id: str,
+        converter: LibreOfficeConverter | None = None,
+    ) -> Path:
+        file_format, source_path, edit_cursor, head_op_id, blocks = (
+            self._load_preview_snapshot(session_id)
+        )
+        if file_format != "docx":
+            raise UnsupportedFormatError(
+                f"DOCX 预览流仅支持 .docx 文档，当前会话格式为 .{file_format}。"
+            )
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Source .docx file not found: {source_path}")
+
+        eff_converter = converter if converter is not None else self.libreoffice_converter
+        lo_tag = "lo1" if (eff_converter is not None and eff_converter.available) else "lo0"
+        state_hash = _preview_state_hash(edit_cursor, head_op_id, blocks, extra=lo_tag)
+
+        cache_dir = self._preview_cache_dir(session_id)
+        cached_docx = cache_dir / f"preview_c{edit_cursor}_{state_hash}.docx"
+        if cached_docx.is_file() and cached_docx.stat().st_size > 0:
+            return cached_docx
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        build_preview_docx(
+            source_path,
+            blocks,
+            cached_docx,
+            libreoffice_converter=eff_converter,
+        )
+        _prune_preview_cache(cache_dir, ".docx", cached_docx)
+        return cached_docx
+
+    async def get_preview_pdf(
+        self,
+        session_id: str,
+        converter: LibreOfficeConverter | None = None,
+    ) -> Path:
+        file_format, source_path, edit_cursor, head_op_id, blocks = await asyncio.to_thread(
+            self._load_preview_snapshot,
+            session_id,
+        )
+        if file_format == "pdf":
+            if not source_path.is_file():
+                raise FileNotFoundError(f"Source .pdf file not found: {source_path}")
+            return source_path
+
+        if file_format != "docx":
+            raise UnsupportedFormatError(
+                f"PDF 预览仅支持 .docx 或 .pdf 文档，当前会话格式为 .{file_format}。"
+            )
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Source .docx file not found: {source_path}")
+
+        eff_converter = converter if converter is not None else self.libreoffice_converter
+        if eff_converter is None:
+            raise LibreOfficeUnavailableError(
+                "当前服务未启用 LibreOffice 1:1 预览服务，请安装 LibreOffice 并重启服务。"
+            )
+        eff_converter.ensure_available()
+
+        state_hash = _preview_state_hash(edit_cursor, head_op_id, blocks)
+        cache_dir = self._preview_cache_dir(session_id)
+        cached_pdf = cache_dir / f"preview_c{edit_cursor}_{state_hash}.pdf"
+        if cached_pdf.is_file() and cached_pdf.stat().st_size > 0:
+            return cached_pdf
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="wordcheck_pdf_src_") as tmp_dir_str:
+            tmp_docx = Path(tmp_dir_str) / f"preview_c{edit_cursor}.docx"
+            await asyncio.to_thread(export_modified_docx, source_path, blocks, tmp_docx)
+            await eff_converter.convert_docx_to_pdf(
+                tmp_docx,
+                cached_pdf,
+                session_key=session_id,
+                reuse_existing=True,
+            )
+
+        _prune_preview_cache(cache_dir, ".pdf", cached_pdf)
+        return cached_pdf

@@ -7,7 +7,7 @@ import {
   Loader2,
   Sparkles,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   DocumentBlock,
   IssueSource,
@@ -93,6 +93,59 @@ const SEVERITY_LABELS: Record<ReviewIssue["severity"], string> = {
 };
 
 const BATCH_ELIGIBLE_SOURCES = new Set<IssueSource>(["lexicon", "hard_rule", "hybrid"]);
+const BATCH_EXCLUDED_CATEGORIES = new Set<string>(["confused_concept"]);
+const BATCH_EXCLUDED_RULE_CODES = new Set<string>([
+  "lexicon_indoc_homophone",
+  "lexicon_indoc_fuzzy_pinyin",
+  "lexicon_fuzzy_pinyin",
+  "lexicon_edit_distance",
+  "offline_csc_homophone",
+]);
+const BATCH_REAL_WORD_MIN_CONFIDENCE = 0.9;
+const BATCH_CONFIRM_THRESHOLD = 10;
+
+export function isIssueBatchAcceptable(
+  issue: ReviewIssue,
+  block: DocumentBlock | undefined,
+  minConfidence = 0.85
+): boolean {
+  if (issue.status !== "pending") return false;
+  if (issue.is_paragraph_level) return false;
+  if (!issue.suggested_text || issue.original_text === issue.suggested_text) return false;
+  if (!block?.editable) return false;
+  if (!BATCH_ELIGIBLE_SOURCES.has(issue.source)) return false;
+  if (BATCH_EXCLUDED_CATEGORIES.has(issue.category)) return false;
+
+  const ruleCode = (issue.rule_code ?? "").trim();
+  if (BATCH_EXCLUDED_RULE_CODES.has(ruleCode)) return false;
+  const rawCodes = ruleCode
+    .split(",")
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (
+    rawCodes.length > 0 &&
+    issue.source !== "hybrid" &&
+    rawCodes.every((c) => BATCH_EXCLUDED_RULE_CODES.has(c))
+  ) {
+    return false;
+  }
+
+  if (issue.confidence < minConfidence) return false;
+  if (
+    ruleCode === "lexicon_real_word_homophone" &&
+    issue.confidence < Math.max(minConfidence, BATCH_REAL_WORD_MIN_CONFIDENCE)
+  ) {
+    return false;
+  }
+
+  for (const ps of block.protected_spans ?? []) {
+    if (ps.start < ps.end && issue.start_offset < ps.end && issue.end_offset > ps.start) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 function formatCategoryLabel(category: string): string {
   return CATEGORY_LABELS[category] ?? category;
@@ -118,6 +171,11 @@ export function IssueListPane({
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [rememberRuleMap, setRememberRuleMap] = useState<Record<string, boolean>>({});
   const [selectedFeedbackTagId, setSelectedFeedbackTagId] = useState<string>("");
+  const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
+
+  useEffect(() => {
+    setConfirmBatchOpen(false);
+  }, [issues]);
 
   const effectiveTargetTagId = selectedFeedbackTagId || defaultTargetTagId || "global";
 
@@ -139,16 +197,50 @@ export function IssueListPane({
     return Array.from(set).sort();
   }, [issues]);
 
-  const highConfidenceRuleCount = useMemo(() => {
-    return issues.filter((iss) => {
-      if (iss.status !== "pending") return false;
-      if (iss.is_paragraph_level || !iss.suggested_text) return false;
-      if (!BATCH_ELIGIBLE_SOURCES.has(iss.source)) return false;
-      if (iss.confidence < 0.85) return false;
-      const blk = blocksById[iss.block_id];
-      return Boolean(blk?.editable);
-    }).length;
+  const batchAcceptSummary = useMemo(() => {
+    const breakdownMap = new Map<string, number>();
+    let count = 0;
+    for (const iss of issues) {
+      if (!isIssueBatchAcceptable(iss, blocksById[iss.block_id])) {
+        continue;
+      }
+      count += 1;
+      const label = formatCategoryLabel(iss.category || "general");
+      breakdownMap.set(label, (breakdownMap.get(label) ?? 0) + 1);
+    }
+    const breakdown = Array.from(breakdownMap.entries())
+      .map(([label, itemCount]) => ({ label, count: itemCount }))
+      .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
+
+    const breakdownText = breakdown.map((item) => `${item.label} ${item.count} 处`).join("、");
+    const tooltip =
+      count === 0
+        ? "当前无可自动批量采纳的高置信度确定性规则项（已自动排除易混概念与启发式猜测）"
+        : `将批量采纳 ${count} 条高置信规则项（含${breakdownText}）；已自动排除易混概念、单证据/启发式猜测及纯大模型建议`;
+
+    return { count, breakdown, breakdownText, tooltip };
   }, [issues, blocksById]);
+
+  const highConfidenceRuleCount = batchAcceptSummary.count;
+  const showConfirmPanel =
+    confirmBatchOpen &&
+    highConfidenceRuleCount >= BATCH_CONFIRM_THRESHOLD &&
+    !isBatchAccepting &&
+    !isReviewing;
+
+  const handleBatchButtonClick = () => {
+    if (highConfidenceRuleCount >= BATCH_CONFIRM_THRESHOLD) {
+      setConfirmBatchOpen((open) => !open);
+      return;
+    }
+    setConfirmBatchOpen(false);
+    onBatchAccept();
+  };
+
+  const handleConfirmBatchAccept = () => {
+    setConfirmBatchOpen(false);
+    onBatchAccept();
+  };
 
   const filteredIssues = useMemo(() => {
     return issues.filter((iss) => {
@@ -247,8 +339,9 @@ export function IssueListPane({
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5">
           <button
             type="button"
-            onClick={onBatchAccept}
+            onClick={handleBatchButtonClick}
             disabled={highConfidenceRuleCount === 0 || isBatchAccepting || isReviewing}
+            title={batchAcceptSummary.tooltip}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {isBatchAccepting ? (
@@ -278,6 +371,38 @@ export function IssueListPane({
             </label>
           )}
         </div>
+
+        {showConfirmPanel && (
+          <div
+            data-testid="batch-accept-confirm-panel"
+            role="region"
+            aria-label="批量采纳确认摘要"
+            className="mt-2.5 rounded-lg border border-emerald-200 bg-emerald-50/80 p-2.5 text-xs text-slate-700"
+          >
+            <p className="font-medium text-emerald-900">
+              确认批量采纳 {highConfidenceRuleCount} 条高置信规则修改？
+            </p>
+            <p className="mt-1 text-[11px] leading-4 text-slate-600">
+              包含：{batchAcceptSummary.breakdownText}。已自动排除易混概念、单证据/启发式猜测及纯大模型建议，采纳后可随时撤销。
+            </p>
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmBatchOpen(false)}
+                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmBatchAccept}
+                className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+              >
+                确认采纳 ({highConfidenceRuleCount})
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Issue cards list */}

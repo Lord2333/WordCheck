@@ -17,7 +17,8 @@ DEFAULT_ENABLED_RULES: dict[str, bool] = {
 }
 
 DEFAULT_LLM_SYSTEM_PROMPT = (
-    "你是一名严谨的技术报告审校专家。请检查给定技术文档片段中的语病、语句规范、"
+    "你是一名严谨的技术报告审校专家。请检查给定技术文档片段中的同音/谐音真词错别字"
+    "（如结合上下文应为“电极涂敷工艺”却误写为“电极屠夫工艺”）、专业术语错用、语病、语句规范、"
     "上下文概念误用与逻辑矛盾。原文中的脱敏占位符（如 [[ORG_01]]）必须原样保留，"
     "不要猜解或删除。请仅输出严格 JSON 数组，每项包含字段："
     "block_id, original_text, suggested_text, category, severity, reason。"
@@ -25,18 +26,27 @@ DEFAULT_LLM_SYSTEM_PROMPT = (
 )
 
 DEFAULT_LLM_CHECKLIST: list[str] = [
+    "同音/谐音真词错别字检查（结合上下文及本文档高频术语，如“电极屠夫工艺”→“电极涂敷工艺”）",
     "语病、成分残缺与指代不明检查",
     "专业术语与易混概念的上下文准确性",
     "前后技术指标、数值与结论逻辑一致性",
     "工程技术文档表述规范性与严谨度",
 ]
 
+# Built-in IPv4 regex kept intentionally broad at the regex layer; 4-level section/version
+# false-positive suppression is applied semantically in DesensitizeSession so existing
+# databases upgrade seamlessly without overwriting user-edited rules.
+BUILTIN_IPV4_PATTERN = (
+    r"(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
+    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9]|\.[0-9])"
+)
+
 DEFAULT_DESENSITIZE_RULES: tuple[tuple[str, str, str, str, str, int], ...] = (
     (
         "builtin_ipv4",
         "IPv4 地址",
         "regex",
-        r"(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9]|\.[0-9])",
+        BUILTIN_IPV4_PATTERN,
         "IP",
         1,
     ),

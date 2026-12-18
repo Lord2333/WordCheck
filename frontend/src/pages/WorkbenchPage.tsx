@@ -4,6 +4,7 @@ import { ApiError, apiClient } from "../api/client";
 import type {
   DesensitizePreviewResponse,
   DocumentBlock,
+  DocumentViewMode,
   ExportMode,
   LexiconTag,
   LlmEndpoint,
@@ -14,7 +15,11 @@ import type {
   SessionDetail,
 } from "../api/types";
 import { DesensitizePreviewModal } from "../components/DesensitizePreviewModal";
-import { DocumentPane } from "../components/DocumentPane";
+import {
+  DocumentPane,
+  getDefaultViewMode,
+  normalizeViewMode,
+} from "../components/DocumentPane";
 import { IssueListPane } from "../components/IssueListPane";
 import { WorkbenchToolbar, type ReviewProgressState } from "../components/WorkbenchToolbar";
 
@@ -73,6 +78,7 @@ export function WorkbenchPage({
 }: WorkbenchPageProps) {
   const [session, setSession] = useState<SessionDetail | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
+  const [viewMode, setViewMode] = useState<DocumentViewMode>("simplified");
 
   const [profiles, setProfiles] = useState<ReviewProfile[]>([]);
   const [tags, setTags] = useState<LexiconTag[]>([]);
@@ -121,6 +127,22 @@ export function WorkbenchPage({
     }
   }, [runtimeStatus.offline_only, mode]);
 
+  // Gracefully fall back if LibreOffice availability changes while viewing .docx in PDF mode
+  const sessionFileFormat = session?.file_format ?? null;
+  useEffect(() => {
+    if (!sessionFileFormat) {
+      return;
+    }
+    const normalized = normalizeViewMode(
+      viewMode,
+      sessionFileFormat,
+      Boolean(runtimeStatus.libreoffice_available)
+    );
+    if (normalized !== viewMode) {
+      setViewMode(normalized);
+    }
+  }, [sessionFileFormat, viewMode, runtimeStatus.libreoffice_available]);
+
   // Cleanup SSE stream & pulse timer on unmount
   useEffect(() => {
     return () => {
@@ -167,6 +189,7 @@ export function WorkbenchPage({
         return;
       }
       setSession(detail);
+      setViewMode(getDefaultViewMode(detail.file_format));
       setSelectedProfileId(detail.profile_id || "default");
       setMode(offlineOnlyRef.current ? "offline" : detail.mode);
     } catch (err) {
@@ -212,6 +235,7 @@ export function WorkbenchPage({
     if (!activeSessionId) {
       setLoadingSession(false);
       setSession(null);
+      setViewMode("simplified");
       return;
     }
 
@@ -325,7 +349,7 @@ export function WorkbenchPage({
             },
             onIssues: (ev) => {
               if (!isCurrentStream()) return;
-              streamedDraftCount += ev.issues.length;
+              streamedDraftCount += ev.issue_count ?? ev.issues?.length ?? 0;
               setReviewProgress((prev) => ({
                 percent: prev?.percent ?? 50,
                 stage: ev.stage,
@@ -630,9 +654,13 @@ export function WorkbenchPage({
         return;
       }
       setSession(refreshed);
+      const skippedCount = resp.skipped_issue_ids?.length ?? 0;
       setNotice({
         kind: "info",
-        text: `已批量采纳 ${resp.accepted_count} 条高置信度规则修改。`,
+        text:
+          skippedCount > 0
+            ? `已批量采纳 ${resp.accepted_count} 条高置信度规则修改（已保留 ${skippedCount} 条需人工复核项）。`
+            : `已批量采纳 ${resp.accepted_count} 条高置信度规则修改。`,
       });
     } catch (err) {
       if (activeSessionIdRef.current === targetSessionId) {
@@ -932,6 +960,9 @@ export function WorkbenchPage({
           <div className="flex min-h-0 w-full flex-col lg:w-[62%]">
             <DocumentPane
               session={session}
+              runtimeStatus={runtimeStatus}
+              viewMode={viewMode}
+              onViewModeChange={setViewMode}
               selectedIssueId={selectedIssueId}
               pulsingBlockId={pulsingBlockId}
               blockRefs={blockRefs}

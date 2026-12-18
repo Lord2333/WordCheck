@@ -15,11 +15,17 @@ from app.api import (
     format_error_detail,
     get_config,
     get_db,
+    get_libreoffice_converter,
     get_review_orchestrator,
     get_session_service,
     read_upload_limited,
 )
-from app.services.session_service import _load_session_row
+from app.models.schemas import ReviewStartResponse, ReviewStatusResponse
+from app.services.session_service import (
+    DOCX_MEDIA_TYPE,
+    PDF_MEDIA_TYPE,
+    _load_session_row,
+)
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -101,6 +107,7 @@ async def stream_review(
 ) -> StreamingResponse:
     req = body or ReviewStreamRequest()
     orchestrator = get_review_orchestrator(request)
+    cancel_event = asyncio.Event()
 
     gen = orchestrator.run_review_stream(
         session_id=session_id,
@@ -110,6 +117,7 @@ async def stream_review(
         use_desensitize=req.use_desensitize,
         summary_check=req.summary_check,
         retry_chunk_indices=req.retry_chunk_indices,
+        cancel_event=cancel_event,
     )
 
     # Prime the generator before building StreamingResponse so pre-flight errors
@@ -140,7 +148,9 @@ async def stream_review(
             yield _format_sse_frame({"type": "error", "detail": format_error_detail(exc)})
         finally:
             if not completed:
-                orchestrator.cancel_review(session_id)
+                cancel_event.set()
+                if not orchestrator.is_superseded(session_id, cancel_event):
+                    orchestrator.cancel_review(session_id)
             await gen.aclose()
 
     return StreamingResponse(
@@ -150,6 +160,40 @@ async def stream_review(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.post("/{session_id}/review/start", response_model=ReviewStartResponse)
+async def start_review(
+    session_id: str,
+    request: Request,
+    body: Annotated[ReviewStreamRequest | None, Body()] = None,
+) -> ReviewStartResponse:
+    req = body or ReviewStreamRequest()
+    orchestrator = get_review_orchestrator(request)
+    return await orchestrator.start_review_job(
+        session_id=session_id,
+        profile_id=req.profile_id,
+        mode=req.mode,  # type: ignore[arg-type]
+        endpoint_id=req.endpoint_id,
+        use_desensitize=req.use_desensitize,
+        summary_check=req.summary_check,
+        retry_chunk_indices=req.retry_chunk_indices,
+    )
+
+
+@router.get("/{session_id}/review/status", response_model=ReviewStatusResponse)
+async def get_review_status(
+    session_id: str,
+    request: Request,
+    job_id: str | None = Query(default=None),
+    after: int = Query(default=0),
+) -> ReviewStatusResponse:
+    orchestrator = get_review_orchestrator(request)
+    return orchestrator.get_review_job_status(
+        session_id=session_id,
+        job_id=job_id,
+        after=after,
     )
 
 
@@ -289,3 +333,64 @@ async def export_session(
     if isinstance(payload, Path):
         return FileResponse(path=payload, media_type=media_type, headers=headers)
     return Response(content=payload, media_type=media_type, headers=headers)
+
+
+@router.get("/{session_id}/media/{media_name:path}")
+async def get_session_media(
+    session_id: str,
+    media_name: str,
+    request: Request,
+) -> Response:
+    svc = get_session_service(request)
+    data, content_type = await asyncio.to_thread(
+        svc.read_session_media,
+        session_id,
+        media_name,
+    )
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if content_type == "image/svg+xml" or not content_type.startswith("image/"):
+        headers["Content-Security-Policy"] = "sandbox"
+    return Response(content=data, media_type=content_type, headers=headers)
+
+
+@router.get("/{session_id}/preview.docx")
+async def get_session_preview_docx(
+    session_id: str,
+    request: Request,
+) -> FileResponse:
+    svc = get_session_service(request)
+    converter = get_libreoffice_converter(request)
+    preview_path = await asyncio.to_thread(
+        svc.get_preview_docx,
+        session_id,
+        converter,
+    )
+    return FileResponse(
+        path=preview_path,
+        media_type=DOCX_MEDIA_TYPE,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/{session_id}/preview.pdf")
+async def get_session_preview_pdf(
+    session_id: str,
+    request: Request,
+) -> FileResponse:
+    svc = get_session_service(request)
+    converter = get_libreoffice_converter(request)
+    preview_path = await svc.get_preview_pdf(session_id, converter=converter)
+    return FileResponse(
+        path=preview_path,
+        media_type=PDF_MEDIA_TYPE,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

@@ -23,10 +23,15 @@ type AppView = "workbench" | "corpus" | "profiles" | "settings";
 // Fail-closed default until /api/v1/health confirms runtime policy.
 const FAIL_CLOSED_RUNTIME_STATUS: RuntimeStatus = {
   status: "unknown",
-  version: "1.0.0",
+  version: "1.1.1",
   offline_only: true,
   lan_llm_only: false,
   max_upload_bytes: 20 * 1024 * 1024,
+  libreoffice_available: false,
+  libreoffice_version: null,
+  csc_enabled: false,
+  csc_model_ready: false,
+  csc_model_dir: null,
 };
 
 function formatHealthError(err: unknown): string {
@@ -113,7 +118,7 @@ export function App() {
                 技术报告检验工作台
               </span>
               <span className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600">
-                v{runtimeStatus.version || "1.0.0"}
+                v{runtimeStatus.version || "1.1.1"}
               </span>
             </div>
           </div>

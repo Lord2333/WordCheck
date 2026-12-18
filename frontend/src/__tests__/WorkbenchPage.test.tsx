@@ -1,7 +1,14 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, apiClient } from "../api/client";
+import {
+  ApiError,
+  __resetSseFallbackForTests,
+  apiClient,
+  getMediaUrl,
+  getPreviewDocxUrl,
+  getPreviewPdfUrl,
+} from "../api/client";
 import type {
   DesensitizePreviewResponse,
   LlmEndpoint,
@@ -10,6 +17,46 @@ import type {
   RuntimeStatus,
   SessionDetail,
 } from "../api/types";
+import type { DocxOriginalPaneProps } from "../components/DocxOriginalPane";
+import type { PdfPreviewPaneProps } from "../components/PdfPreviewPane";
+
+vi.mock("../components/DocxOriginalPane", () => ({
+  DocxOriginalPane: (props: DocxOriginalPaneProps) => (
+    <div
+      data-testid="mock-docx-original-pane"
+      data-session-id={props.sessionId}
+      data-edit-cursor={props.editCursor !== undefined ? String(props.editCursor) : ""}
+      data-selected-issue-id={props.selectedIssueId ?? ""}
+    >
+      <span>原版纸面预览组件 ({props.sessionId})</span>
+      {props.onFallbackToSimplified && (
+        <button type="button" onClick={props.onFallbackToSimplified}>
+          原版渲染失败降级
+        </button>
+      )}
+    </div>
+  ),
+}));
+
+vi.mock("../components/PdfPreviewPane", () => ({
+  PdfPreviewPane: (props: PdfPreviewPaneProps) => (
+    <div
+      data-testid="mock-pdf-preview-pane"
+      data-session-id={props.sessionId}
+      data-is-native-pdf={String(Boolean(props.isNativePdf))}
+      data-edit-cursor={props.editCursor !== undefined ? String(props.editCursor) : ""}
+      data-initial-page={props.initialPage !== undefined ? String(props.initialPage) : ""}
+    >
+      <span>{props.isNativePdf ? "原版 PDF 预览组件" : "1:1 打印版 PDF 预览组件"}</span>
+      {props.onFallbackToSimplified && (
+        <button type="button" onClick={props.onFallbackToSimplified}>
+          PDF渲染失败降级
+        </button>
+      )}
+    </div>
+  ),
+}));
+
 import { WorkbenchPage } from "../pages/WorkbenchPage";
 
 function buildSessionDetail(overrides: Partial<SessionDetail> = {}): SessionDetail {
@@ -134,7 +181,7 @@ const DEFAULT_ENDPOINTS: LlmEndpoint[] = [
 
 const OFFLINE_LOCKED_STATUS: RuntimeStatus = {
   status: "ok",
-  version: "1.0.0",
+  version: "1.1.1",
   offline_only: true,
   lan_llm_only: false,
   max_upload_bytes: 20 * 1024 * 1024,
@@ -142,7 +189,7 @@ const OFFLINE_LOCKED_STATUS: RuntimeStatus = {
 
 const STANDARD_STATUS: RuntimeStatus = {
   status: "ok",
-  version: "1.0.0",
+  version: "1.1.1",
   offline_only: false,
   lan_llm_only: false,
   max_upload_bytes: 20 * 1024 * 1024,
@@ -228,6 +275,10 @@ describe("WorkbenchPage", () => {
     await waitFor(() => {
       expect(getSessionSpy).toHaveBeenCalledWith("sess_1");
     });
+
+    // .docx defaults to 原版纸面; switch to 精简审校 to test simplified-pane DOM interactions
+    expect(await screen.findByTestId("mock-docx-original-pane")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
 
     // Auto-numbered heading prefix renders in left document pane
     expect(await screen.findByText("1.1")).toBeInTheDocument();
@@ -369,6 +420,10 @@ describe("WorkbenchPage", () => {
         onSessionChange={vi.fn()}
       />
     );
+
+    // Switch from default 原版纸面 to 精简审校 for simplified DOM assertions
+    await screen.findByTestId("mock-docx-original-pane");
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
 
     // Tracked changes warning banner & structured table cells render
     expect(
@@ -696,6 +751,12 @@ describe("WorkbenchPage", () => {
     expect(signalHolder.current?.aborted).toBe(true);
     expect(screen.queryByRole("dialog", { name: "脱敏预览" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("review-progress-bar")).not.toBeInTheDocument();
+    expect(await screen.findByText("会话B报告")).toBeInTheDocument();
+    expect(await screen.findByTestId("mock-docx-original-pane")).toHaveAttribute(
+      "data-session-id",
+      "sess_b"
+    );
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
     expect(await screen.findByText("会话B专属正文。")).toBeInTheDocument();
 
     // Resolving stale session A stream must NOT overwrite session B
@@ -758,7 +819,7 @@ describe("WorkbenchPage", () => {
       />
     );
 
-    await screen.findByText("系统总体架构");
+    await screen.findByText("技术方案报告");
     await user.click(screen.getByRole("button", { name: /开始检验/ }));
 
     const errorBar = await screen.findByTestId("review-progress-bar");
@@ -856,6 +917,9 @@ describe("WorkbenchPage", () => {
       />
     );
 
+    await screen.findByTestId("mock-docx-original-pane");
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
+
     const highlightSpan = await screen.findByTestId("highlight-span-b1-iss_1");
     await user.click(highlightSpan);
     const popover = await screen.findByTestId("quick-action-popover");
@@ -943,6 +1007,9 @@ describe("WorkbenchPage", () => {
         onSessionChange={vi.fn()}
       />
     );
+
+    await screen.findByTestId("mock-docx-original-pane");
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
 
     // Open quick-action popover before starting review
     const span = await screen.findByTestId("highlight-span-b1-iss_1");
@@ -1163,7 +1230,7 @@ describe("WorkbenchPage", () => {
       />
     );
 
-    await screen.findByText("1.1");
+    await screen.findByText("技术方案报告");
     await user.click(screen.getByRole("button", { name: /脱敏预览/ }));
 
     const dialog = await screen.findByRole("dialog", { name: "脱敏预览" });
@@ -1177,10 +1244,420 @@ describe("WorkbenchPage", () => {
     expect(lowercaseBadges).toHaveLength(1);
     expect(nonAsciiBadges).toHaveLength(1);
   });
+
+  it("accumulates polling issue_count in review progress when onIssues omits issues array", async () => {
+    const user = userEvent.setup();
+    Element.prototype.scrollIntoView = vi.fn();
+
+    vi.spyOn(apiClient, "getSession").mockResolvedValue(buildSessionDetail());
+
+    let finishReview!: () => void;
+    vi.spyOn(apiClient, "streamReview").mockImplementation((_sid, _payload, handlers) => {
+      handlers.onProgress?.({ type: "progress", stage: "lexicon", percent: 40 });
+      handlers.onIssues?.({ type: "issues", stage: "lexicon", issue_count: 3 });
+      handlers.onIssues?.({ type: "issues", stage: "hard_rule", issue_count: 2 });
+      return new Promise<void>((resolve) => {
+        finishReview = () => {
+          handlers.onDone?.({
+            type: "done",
+            session_id: "sess_1",
+            status: "reviewed",
+            cancelled: false,
+            total_issues: 5,
+            failed_chunks: [],
+          });
+          resolve();
+        };
+      });
+    });
+
+    render(
+      <WorkbenchPage
+        runtimeStatus={STANDARD_STATUS}
+        activeSessionId="sess_1"
+        onSessionChange={vi.fn()}
+      />
+    );
+
+    await screen.findByText("技术方案报告");
+    await user.click(screen.getByRole("button", { name: /开始检验/ }));
+
+    expect(await screen.findByText("实时检出 5 条候选问题...")).toBeInTheDocument();
+
+    await act(async () => {
+      finishReview();
+    });
+    expect(await screen.findByText("审校完成，共 5 条问题")).toBeInTheDocument();
+  });
+
+  it("defaults .docx to original view, switches to simplified view with images, click-to-zoom lightbox, VML/EMF placeholders, alignment, and fallback", async () => {
+    const user = userEvent.setup();
+    Element.prototype.scrollIntoView = vi.fn();
+
+    const richDocxSession = buildSessionDetail({
+      id: "sess_media",
+      title: "含插图技术报告",
+      filename: "含插图技术报告.docx",
+      file_format: "docx",
+      blocks: [
+        {
+          block_id: "b_img",
+          block_type: "paragraph",
+          order_index: 0,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "",
+          text: "",
+          editable: false,
+          protected_spans: [],
+          source_meta: {
+            para_idx: 0,
+            alignment: "center",
+            images: [
+              {
+                media_name: "arch diagram#1.png",
+                rel_id: "rId4",
+                content_type: "image/png",
+                renderable: true,
+                width_pt: 240,
+                height_pt: 120,
+                source_kind: "drawingml",
+              },
+            ],
+          },
+          page_number: null,
+        },
+        {
+          block_id: "b_caption",
+          block_type: "paragraph",
+          order_index: 1,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "图 1-1 系统总体架构图",
+          text: "图 1-1 系统总体架构图",
+          editable: true,
+          protected_spans: [],
+          source_meta: {
+            para_idx: 1,
+            alignment: "center",
+            is_caption_style: true,
+          },
+          page_number: null,
+        },
+        {
+          block_id: "b_emf",
+          block_type: "paragraph",
+          order_index: 2,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "",
+          text: "",
+          editable: false,
+          protected_spans: [],
+          source_meta: {
+            para_idx: 2,
+            images: [
+              {
+                media_name: "formula1.emf",
+                rel_id: "rId5",
+                content_type: "image/x-emf",
+                renderable: false,
+                width_pt: 120,
+                height_pt: 48,
+                source_kind: "vml",
+              },
+            ],
+          },
+          page_number: null,
+        },
+        {
+          block_id: "b_vml",
+          block_type: "paragraph",
+          order_index: 3,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "",
+          text: "",
+          editable: false,
+          protected_spans: [],
+          source_meta: {
+            para_idx: 3,
+            has_drawing: true,
+            drawing_text_preview: "主变电站 220kV 接线示意图",
+          },
+          page_number: null,
+        },
+        {
+          block_id: "b_empty",
+          block_type: "paragraph",
+          order_index: 4,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "",
+          text: "",
+          editable: true,
+          protected_spans: [],
+          source_meta: { para_idx: 4 },
+          page_number: null,
+        },
+      ],
+      issues: [],
+    });
+
+    vi.spyOn(apiClient, "getSession").mockResolvedValue(richDocxSession);
+
+    render(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: false }}
+        activeSessionId="sess_media"
+        onSessionChange={vi.fn()}
+      />
+    );
+
+    // 1. Defaults to 原版纸面
+    const originalPane = await screen.findByTestId("mock-docx-original-pane");
+    expect(originalPane).toHaveAttribute("data-session-id", "sess_media");
+    expect(screen.getByRole("button", { name: "原版纸面" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "精简审校" })).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    );
+
+    // 2. Switch to 精简审校
+    await user.click(screen.getByRole("button", { name: "精简审校" }));
+    expect(screen.queryByTestId("mock-docx-original-pane")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "精简审校" })).toHaveAttribute("aria-pressed", "true");
+
+    // 3. Renderable image block shows <img> with encoded media URL and NO "空段落"
+    const imgBlock = screen.getByTestId("doc-block-b_img");
+    expect(within(imgBlock).queryByText(/空段落/)).not.toBeInTheDocument();
+    const imgEl = within(imgBlock).getByRole("img", { name: /arch diagram#1\.png/ });
+    expect(imgEl).toHaveAttribute(
+      "src",
+      "/api/v1/sessions/sess_media/media/arch%20diagram%231.png"
+    );
+
+    // Click image -> opens zoom lightbox modal, Escape closes it
+    await user.click(within(imgBlock).getByRole("button", { name: /放大查看图片/ }));
+    const lightbox = await screen.findByRole("dialog", { name: "图片大图预览" });
+    expect(within(lightbox).getByRole("img")).toHaveAttribute(
+      "src",
+      "/api/v1/sessions/sess_media/media/arch%20diagram%231.png"
+    );
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "图片大图预览" })).not.toBeInTheDocument();
+
+    // 4. Non-renderable EMF block renders placeholder card without <img> or "空段落"
+    const emfBlock = screen.getByTestId("doc-block-b_emf");
+    expect(within(emfBlock).queryByText(/空段落/)).not.toBeInTheDocument();
+    expect(within(emfBlock).queryByRole("img")).not.toBeInTheDocument();
+    expect(within(emfBlock).getByText(/formula1\.emf/)).toBeInTheDocument();
+    expect(within(emfBlock).getByText(/EMF/)).toBeInTheDocument();
+
+    // 5. VML/drawing block renders drawing placeholder card with drawing_text_preview and NO "空段落"
+    const vmlBlock = screen.getByTestId("doc-block-b_vml");
+    expect(within(vmlBlock).queryByText(/空段落/)).not.toBeInTheDocument();
+    expect(within(vmlBlock).getByText(/主变电站 220kV 接线示意图/)).toBeInTheDocument();
+
+    // 6. Alignment applied to caption block, while genuine empty block still displays 空段落
+    const captionBlock = screen.getByTestId("doc-block-b_caption");
+    expect(within(captionBlock).getByText("图 1-1 系统总体架构图").closest("div")).toHaveClass(
+      "text-center"
+    );
+    expect(within(screen.getByTestId("doc-block-b_empty")).getByText(/空段落/)).toBeInTheDocument();
+
+    // 7. Switching back to 原版纸面 and triggering render-failure fallback returns to 精简审校
+    await user.click(screen.getByRole("button", { name: "原版纸面" }));
+    expect(await screen.findByTestId("mock-docx-original-pane")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "原版渲染失败降级" }));
+    expect(screen.getByRole("button", { name: "精简审校" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("doc-block-b_img")).toBeInTheDocument();
+  });
+
+  it("controls LibreOffice 1:1 PDF view visibility via runtimeStatus.libreoffice_available and falls back gracefully", async () => {
+    const user = userEvent.setup();
+    Element.prototype.scrollIntoView = vi.fn();
+
+    vi.spyOn(apiClient, "getSession").mockResolvedValue(
+      buildSessionDetail({ id: "sess_lo", edit_cursor: 3 })
+    );
+
+    const { rerender } = render(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: false }}
+        activeSessionId="sess_lo"
+        onSessionChange={vi.fn()}
+      />
+    );
+
+    await screen.findByTestId("mock-docx-original-pane");
+    // Hidden when libreoffice_available === false
+    expect(screen.queryByRole("button", { name: /1:1 打印版/ })).not.toBeInTheDocument();
+
+    // Shown when libreoffice_available === true
+    rerender(
+      <WorkbenchPage
+        runtimeStatus={{
+          ...STANDARD_STATUS,
+          libreoffice_available: true,
+          libreoffice_version: "LibreOffice 24.2",
+        }}
+        activeSessionId="sess_lo"
+        onSessionChange={vi.fn()}
+      />
+    );
+
+    const pdfBtn = screen.getByRole("button", { name: /1:1 打印版 \(PDF\)/ });
+    expect(pdfBtn).toBeInTheDocument();
+    await user.click(pdfBtn);
+
+    const pdfPane = await screen.findByTestId("mock-pdf-preview-pane");
+    expect(pdfPane).toHaveAttribute("data-session-id", "sess_lo");
+    expect(pdfPane).toHaveAttribute("data-is-native-pdf", "false");
+    expect(pdfPane).toHaveAttribute("data-edit-cursor", "3");
+
+    // Fallback callback inside PdfPreviewPane switches to 精简审校
+    await user.click(screen.getByRole("button", { name: "PDF渲染失败降级" }));
+    expect(screen.getByRole("button", { name: "精简审校" })).toHaveAttribute("aria-pressed", "true");
+
+    // Switch back to 1:1 PDF, then lose LibreOffice availability -> gracefully falls back out of PDF mode
+    await user.click(screen.getByRole("button", { name: /1:1 打印版 \(PDF\)/ }));
+    expect(await screen.findByTestId("mock-pdf-preview-pane")).toBeInTheDocument();
+
+    rerender(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: false }}
+        activeSessionId="sess_lo"
+        onSessionChange={vi.fn()}
+      />
+    );
+    expect(screen.queryByTestId("mock-pdf-preview-pane")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /1:1 打印版/ })).not.toBeInTheDocument();
+    expect(await screen.findByTestId("mock-docx-original-pane")).toBeInTheDocument();
+  });
+
+  it("allows .pdf toggle between simplified and native PDF without LibreOffice, restricts .txt to simplified, and resets view mode across session switches", async () => {
+    const user = userEvent.setup();
+    Element.prototype.scrollIntoView = vi.fn();
+
+    const pdfSession = buildSessionDetail({
+      id: "sess_pdf",
+      title: "只读规范手册",
+      filename: "只读规范手册.pdf",
+      file_format: "pdf",
+      blocks: [
+        {
+          block_id: "p1",
+          block_type: "pdf_page_block",
+          order_index: 0,
+          heading_level: null,
+          auto_number_prefix: null,
+          original_text: "第二页关键指标组健。",
+          text: "第二页关键指标组健。",
+          editable: false,
+          protected_spans: [],
+          source_meta: {},
+          page_number: 2,
+        },
+      ],
+      issues: [
+        {
+          ...buildSessionDetail().issues[0],
+          issue_id: "iss_pdf_1",
+          session_id: "sess_pdf",
+          block_id: "p1",
+          start_offset: 7,
+          end_offset: 9,
+        },
+      ],
+    });
+
+    const txtSession = buildSessionDetail({
+      id: "sess_txt",
+      title: "纯文本草稿",
+      filename: "notes.txt",
+      file_format: "txt",
+      issues: [],
+    });
+
+    const docxSession = buildSessionDetail({
+      id: "sess_docx_reset",
+      title: "新报告文档",
+      filename: "新报告文档.docx",
+      file_format: "docx",
+      issues: [],
+    });
+
+    vi.spyOn(apiClient, "getSession").mockImplementation(async (sid) => {
+      if (sid === "sess_pdf") return pdfSession;
+      if (sid === "sess_txt") return txtSession;
+      return docxSession;
+    });
+
+    const { rerender } = render(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: false }}
+        activeSessionId="sess_pdf"
+        onSessionChange={vi.fn()}
+      />
+    );
+
+    // 1. .pdf defaults to 精简审校 and exposes 原版 PDF even with libreoffice_available=false
+    expect(await screen.findByText("第 2 页 · 只读")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "精简审校" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("button", { name: "原版纸面" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /1:1 打印版/ })).not.toBeInTheDocument();
+
+    // Selecting issue on page 2 then toggling to 原版 PDF passes isNativePdf=true & initialPage=2
+    await user.click(screen.getByTestId("issue-card-iss_pdf_1"));
+    await user.click(screen.getByRole("button", { name: "原版 PDF" }));
+    const nativePdfPane = await screen.findByTestId("mock-pdf-preview-pane");
+    expect(nativePdfPane).toHaveAttribute("data-session-id", "sess_pdf");
+    expect(nativePdfPane).toHaveAttribute("data-is-native-pdf", "true");
+    expect(nativePdfPane).toHaveAttribute("data-initial-page", "2");
+
+    // 2. Switch to .txt -> resets cleanly to 精简审校 only (no original/PDF buttons)
+    rerender(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: true }}
+        activeSessionId="sess_txt"
+        onSessionChange={vi.fn()}
+      />
+    );
+    expect(await screen.findByText("纯文本草稿")).toBeInTheDocument();
+    expect(screen.queryByTestId("mock-pdf-preview-pane")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "原版纸面" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "原版 PDF" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /1:1 打印版/ })).not.toBeInTheDocument();
+    expect(screen.getByText("系统总体架构")).toBeInTheDocument();
+
+    // 3. Switch to .docx -> resets cleanly to 原版纸面
+    rerender(
+      <WorkbenchPage
+        runtimeStatus={{ ...STANDARD_STATUS, libreoffice_available: false }}
+        activeSessionId="sess_docx_reset"
+        onSessionChange={vi.fn()}
+      />
+    );
+    const resetDocxPane = await screen.findByTestId("mock-docx-original-pane");
+    expect(resetDocxPane).toHaveAttribute("data-session-id", "sess_docx_reset");
+  });
+
+  it("builds properly encoded preview and media URLs via client helpers", () => {
+    expect(getPreviewDocxUrl("sess/1?a=b")).toBe("/api/v1/sessions/sess%2F1%3Fa%3Db/preview.docx");
+    expect(getPreviewPdfUrl("sess 2")).toBe("/api/v1/sessions/sess%202/preview.pdf");
+    expect(getMediaUrl("sess_1", "图 1#a.png")).toBe(
+      "/api/v1/sessions/sess_1/media/%E5%9B%BE%201%23a.png"
+    );
+    expect(apiClient.getPreviewDocxUrl("s1")).toBe("/api/v1/sessions/s1/preview.docx");
+    expect(apiClient.getPreviewPdfUrl("s1")).toBe("/api/v1/sessions/s1/preview.pdf");
+    expect(apiClient.getMediaUrl("s1", "img1.png")).toBe("/api/v1/sessions/s1/media/img1.png");
+  });
 });
 
 describe("apiClient.streamReview SSE parser", () => {
   afterEach(() => {
+    __resetSseFallbackForTests();
     vi.unstubAllGlobals();
   });
 
@@ -1221,7 +1698,7 @@ describe("apiClient.streamReview SSE parser", () => {
       { mode: "offline", profile_id: "default" },
       {
         onProgress: (ev) => progressEvents.push(ev.percent),
-        onIssues: (ev) => issueCounts.push(ev.issues.length),
+        onIssues: (ev) => issueCounts.push(ev.issues?.length ?? 0),
         onDone: (ev) => {
           doneStatus = ev.status;
         },
@@ -1239,7 +1716,10 @@ describe("apiClient.streamReview SSE parser", () => {
       vi.fn().mockResolvedValue(
         new Response(JSON.stringify({ detail: "当前处于纯离线锁定模式" }), {
           status: 403,
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-WordCheck-API": "1",
+          },
         })
       )
     );

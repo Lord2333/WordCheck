@@ -27,10 +27,13 @@ import type {
   RecheckBlockResponse,
   ReviewProfile,
   ReviewSseEvent,
+  ReviewStartResponse,
+  ReviewStatusResponse,
   ReviewStreamHandlers,
   ReviewStreamRequest,
   RuntimeStatus,
   SessionDetail,
+  SessionStatus,
   SessionSummary,
   SessionUploadResponse,
   TermCollocation,
@@ -139,34 +142,77 @@ function parseFilenameFromDisposition(disposition: string | null, fallback: stri
   return fallback;
 }
 
-function dispatchSseFrame(rawFrame: string, handlers: ReviewStreamHandlers): void {
-  const normalized = rawFrame.replace(/\r\n/g, "\n");
-  let eventName = "";
-  const dataLines: string[] = [];
+const API_IDENTITY_HEADER = "X-WordCheck-API";
+const POLL_INTERVALS_MS = [300, 500, 800] as const;
 
-  for (const line of normalized.split("\n")) {
-    if (!line || line.startsWith(":")) {
-      continue;
-    }
-    if (line.startsWith("event:")) {
-      eventName = line.slice(6).trim();
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trimStart());
-    }
+let sseFallbackLatched = false;
+
+export function __resetSseFallbackForTests(): void {
+  sseFallbackLatched = false;
+}
+
+function isWordCheckApiResponse(response: Response): boolean {
+  return response.headers.get(API_IDENTITY_HEADER)?.trim() === "1";
+}
+
+function isEventStreamResponse(response: Response): boolean {
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  return contentType.includes("text/event-stream");
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("Aborted", "AbortError");
   }
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
 
-  if (dataLines.length === 0) {
-    return;
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
   }
-
-  const rawData = dataLines.join("\n");
-  let parsed: ReviewSseEvent;
-  try {
-    parsed = JSON.parse(rawData) as ReviewSseEvent;
-  } catch {
-    return;
+  if (typeof err === "object" && err !== null && "name" in err) {
+    return (err as { name?: unknown }).name === "AbortError";
   }
+  return false;
+}
 
+function toAbortError(err: unknown): unknown {
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  ) {
+    return err;
+  }
+  return createAbortError();
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function dispatchReviewEvent(
+  parsed: ReviewSseEvent,
+  handlers: ReviewStreamHandlers,
+  eventName = ""
+): string {
   const effectiveType = parsed.type || eventName;
   switch (effectiveType) {
     case "progress":
@@ -190,11 +236,207 @@ function dispatchSseFrame(rawFrame: string, handlers: ReviewStreamHandlers): voi
     default:
       break;
   }
+  return effectiveType;
+}
+
+function dispatchSseFrame(rawFrame: string, handlers: ReviewStreamHandlers): string {
+  const normalized = rawFrame.replace(/\r\n/g, "\n");
+  let eventName = "";
+  const dataLines: string[] = [];
+
+  for (const line of normalized.split("\n")) {
+    if (!line || line.startsWith(":")) {
+      continue;
+    }
+    if (line.startsWith("event:")) {
+      eventName = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return "";
+  }
+
+  const rawData = dataLines.join("\n");
+  let parsed: ReviewSseEvent;
+  try {
+    parsed = JSON.parse(rawData) as ReviewSseEvent;
+  } catch {
+    return "";
+  }
+
+  return dispatchReviewEvent(parsed, handlers, eventName);
+}
+
+async function pollReview(
+  sessionId: string,
+  payload: ReviewStreamRequest,
+  handlers: ReviewStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  let started: ReviewStartResponse;
+  try {
+    started = await apiClient.startReview(sessionId, payload, signal);
+  } catch (err) {
+    if (isAbortError(err, signal)) {
+      throw toAbortError(err);
+    }
+    throw err;
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
+  let sawDone = false;
+  let sawCancelled = false;
+  let sawError = false;
+
+  const dispatchBatch = (events: ReviewSseEvent[] | undefined): number => {
+    if (!Array.isArray(events) || events.length === 0) {
+      return 0;
+    }
+    for (const ev of events) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      const evType = dispatchReviewEvent(ev, handlers);
+      if (evType === "done") {
+        sawDone = true;
+      } else if (evType === "cancelled") {
+        sawCancelled = true;
+      } else if (evType === "error") {
+        sawError = true;
+      }
+    }
+    return events.length;
+  };
+
+  dispatchBatch(started.events);
+
+  if (started.done || sawDone || sawError) {
+    if (!sawDone && !sawError) {
+      if (started.status === "failed") {
+        handlers.onError?.({
+          type: "error",
+          detail: started.message || "审校失败",
+        });
+      } else {
+        const isCancelled = sawCancelled || started.status === "cancelled";
+        if (isCancelled && !sawCancelled) {
+          handlers.onCancelled?.({
+            type: "cancelled",
+            stage: started.stage || "cancelled",
+            percent: started.percent ?? 0,
+          });
+        }
+        handlers.onDone?.({
+          type: "done",
+          session_id: started.session_id || sessionId,
+          status: (started.status || (isCancelled ? "cancelled" : "reviewed")) as SessionStatus,
+          cancelled: isCancelled,
+          total_issues: 0,
+          failed_chunks: [],
+        });
+      }
+    }
+    return;
+  }
+
+  const jobId = started.job_id;
+  let cursor =
+    typeof started.next_cursor === "number"
+      ? started.next_cursor
+      : (started.events?.length ?? 0);
+  let pollStep = 0;
+
+  while (true) {
+    const delayMs = POLL_INTERVALS_MS[Math.min(pollStep, POLL_INTERVALS_MS.length - 1)];
+    await sleepWithSignal(delayMs, signal);
+
+    let status: ReviewStatusResponse;
+    try {
+      status = await apiClient.getReviewStatus(sessionId, jobId, cursor, signal);
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw toAbortError(err);
+      }
+      throw err;
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    const dispatchedCount = dispatchBatch(status.events);
+    if (typeof status.next_cursor === "number" && status.next_cursor > cursor) {
+      cursor = status.next_cursor;
+    } else if (dispatchedCount > 0) {
+      cursor += dispatchedCount;
+    }
+
+    if (status.done || sawDone || sawError) {
+      if (!sawDone && !sawError) {
+        if (status.status === "failed") {
+          handlers.onError?.({
+            type: "error",
+            detail: status.error_detail || status.message || "审校失败",
+          });
+        } else {
+          const isCancelled = Boolean(
+            status.cancelled || sawCancelled || status.status === "cancelled"
+          );
+          if (isCancelled && !sawCancelled) {
+            handlers.onCancelled?.({
+              type: "cancelled",
+              stage: status.stage || "cancelled",
+              percent: status.percent ?? 0,
+              completed: status.completed,
+              total: status.total,
+            });
+          }
+          handlers.onDone?.({
+            type: "done",
+            session_id: status.session_id || sessionId,
+            status: (status.status || (isCancelled ? "cancelled" : "reviewed")) as SessionStatus,
+            cancelled: isCancelled,
+            total_issues: status.total_issues ?? 0,
+            failed_chunks: status.failed_chunks ?? [],
+          });
+        }
+      }
+      return;
+    }
+
+    if (dispatchedCount > 0) {
+      pollStep = 0;
+    } else {
+      pollStep = Math.min(pollStep + 1, POLL_INTERVALS_MS.length - 1);
+    }
+  }
 }
 
 export interface DownloadedFile {
   blob: Blob;
   filename: string;
+}
+
+export function getPreviewDocxUrl(sessionId: string): string {
+  return `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/preview.docx`;
+}
+
+export function getPreviewPdfUrl(sessionId: string): string {
+  return `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/preview.pdf`;
+}
+
+export function getMediaUrl(sessionId: string, mediaName: string): string {
+  return `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(mediaName)}`;
 }
 
 export const apiClient = {
@@ -226,36 +468,128 @@ export const apiClient = {
     return requestJson<SessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`);
   },
 
+  startReview(
+    sessionId: string,
+    payload: ReviewStreamRequest = {},
+    signal?: AbortSignal
+  ): Promise<ReviewStartResponse> {
+    return requestJson<ReviewStartResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/review/start`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+        signal,
+      }
+    );
+  },
+
+  getReviewStatus(
+    sessionId: string,
+    jobId?: string | null,
+    after = 0,
+    signal?: AbortSignal
+  ): Promise<ReviewStatusResponse> {
+    return requestJson<ReviewStatusResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/review/status${buildQuery({
+        job_id: jobId,
+        after,
+      })}`,
+      {
+        method: "GET",
+        signal,
+      }
+    );
+  },
+
   async streamReview(
     sessionId: string,
     payload: ReviewStreamRequest,
     handlers: ReviewStreamHandlers,
     signal: AbortSignal
   ): Promise<void> {
-    const response = await fetch(
-      `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/review/stream`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        },
-        body: JSON.stringify(payload ?? {}),
-        signal,
-      }
-    );
-
-    if (!response.ok) {
-      throw new ApiError(response.status, await parseErrorDetail(response));
+    if (signal?.aborted) {
+      throw createAbortError();
     }
 
-    if (!response.body) {
+    if (sseFallbackLatched) {
+      await pollReview(sessionId, payload, handlers, signal);
+      return;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(
+        `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/review/stream`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: JSON.stringify(payload ?? {}),
+          signal,
+        }
+      );
+    } catch (err) {
+      if (isAbortError(err, signal)) {
+        throw toAbortError(err);
+      }
+      sseFallbackLatched = true;
+      await pollReview(sessionId, payload, handlers, signal);
+      return;
+    }
+
+    if (signal?.aborted) {
+      if (response.body) {
+        void response.body.cancel().catch(() => {
+          // Ignore stream cancel errors on abort.
+        });
+      }
+      throw createAbortError();
+    }
+
+    if (!response.ok) {
+      if (isWordCheckApiResponse(response)) {
+        throw new ApiError(response.status, await parseErrorDetail(response));
+      }
+      sseFallbackLatched = true;
+      await pollReview(sessionId, payload, handlers, signal);
+      return;
+    }
+
+    if (!isEventStreamResponse(response) || !response.body) {
+      if (response.body) {
+        void response.body.cancel().catch(() => {
+          // Ignore stream cancel errors during fallback.
+        });
+      }
+      sseFallbackLatched = true;
+      await pollReview(sessionId, payload, handlers, signal);
       return;
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
+    let sawTerminal = false;
+    let streamFailedWithNonAbortError = false;
+
+    const onAbort = () => {
+      void reader.cancel().catch(() => {
+        // Ignore stream cancel errors on abort.
+      });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const dispatchFrame = (rawFrame: string) => {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      const evType = dispatchSseFrame(rawFrame, handlers);
+      if (evType === "done" || evType === "cancelled" || evType === "error") {
+        sawTerminal = true;
+      }
+    };
 
     const drainFrames = (flushFinal: boolean) => {
       const normalized = buffer.replace(/\r\n/g, "\n");
@@ -264,7 +598,7 @@ export const apiClient = {
         buffer = "";
         for (const frame of parts) {
           if (frame.trim()) {
-            dispatchSseFrame(frame, handlers);
+            dispatchFrame(frame);
           }
         }
         return;
@@ -272,28 +606,56 @@ export const apiClient = {
       buffer = parts.pop() ?? "";
       for (const frame of parts) {
         if (frame.trim()) {
-          dispatchSseFrame(frame, handlers);
+          dispatchFrame(frame);
         }
       }
     };
 
     try {
       while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        try {
+          readResult = await reader.read();
+        } catch (err) {
+          if (isAbortError(err, signal)) {
+            throw toAbortError(err);
+          }
+          if (sawTerminal) {
+            return;
+          }
+          streamFailedWithNonAbortError = true;
+          break;
+        }
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+        if (readResult.done) {
           buffer += decoder.decode();
           drainFrames(true);
           break;
         }
-        buffer += decoder.decode(value, { stream: true });
+        buffer += decoder.decode(readResult.value, { stream: true });
         drainFrames(false);
       }
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       try {
         reader.releaseLock();
       } catch {
         // Ignore lock release errors on aborted streams.
       }
+    }
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
+    if (streamFailedWithNonAbortError || !sawTerminal) {
+      sseFallbackLatched = true;
+      await pollReview(sessionId, payload, handlers, signal);
     }
   },
 
@@ -395,6 +757,18 @@ export const apiClient = {
 
   getExportUrl(sessionId: string, mode: ExportMode): string {
     return `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/export${buildQuery({ mode })}`;
+  },
+
+  getPreviewDocxUrl(sessionId: string): string {
+    return getPreviewDocxUrl(sessionId);
+  },
+
+  getPreviewPdfUrl(sessionId: string): string {
+    return getPreviewPdfUrl(sessionId);
+  },
+
+  getMediaUrl(sessionId: string, mediaName: string): string {
+    return getMediaUrl(sessionId, mediaName);
   },
 
   async exportSession(sessionId: string, mode: ExportMode): Promise<DownloadedFile> {

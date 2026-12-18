@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from app.engine.builtin_data import BUILTIN_UNIT_RULES
+from app.engine.standard_prefixes import STANDARD_CODE_PREFIXES
 from app.models.schemas import DocumentBlock, DraftIssue
 
 DEFAULT_ENABLED_RULES: dict[str, bool] = {
@@ -77,27 +78,43 @@ _CN_ENUM_HEADING_RE = re.compile(r"^([一二三四五六七八九十百]+)[、.�
 # Shared number patterns for captions and cross-references:
 # supports appendix-prefixed forms (e.g. A-1, A.1, A.1-2) and numeric forms (e.g. 1, 3-1, 2.1, 3.1-2).
 _CAPTION_NUM_PAT = (
-    r"(?:[A-Za-z]\s*[-–—－−.]\s*\d+(?:\s*[-–—－−.]\s*\d+)?"
-    r"|\d+(?:\s*[-–—－−.]\s*\d+){0,2})"
+    r"(?:[A-Za-z][ \u00a0]*[-–—－−.][ \u00a0]*\d+(?:[ \u00a0]*[-–—－−.][ \u00a0]*\d+)?"
+    r"|\d+(?:[ \u00a0]*[-–—－−.][ \u00a0]*\d+){0,2})"
 )
 _COMPOUND_NUM_PAT = (
-    r"(?:[A-Za-z]\s*[-–—－−.]\s*\d+(?:\s*[-–—－−.]\s*\d+)?"
-    r"|\d+\s*[-–—－−.]\s*\d+(?:\s*[-–—－−.]\s*\d+)?)"
+    r"(?:[A-Za-z][ \u00a0]*[-–—－−.][ \u00a0]*\d+(?:[ \u00a0]*[-–—－−.][ \u00a0]*\d+)?"
+    r"|\d+[ \u00a0]*[-–—－−.][ \u00a0]*\d+(?:[ \u00a0]*[-–—－−.][ \u00a0]*\d+)?)"
 )
 
 # Caption patterns (at line start)
+_CAPTION_WS_COLLAPSE_RE = re.compile(r"[ \t\u00a0\u3000]+")
 _ZH_CAPTION_RE = re.compile(
-    rf"^[ \t]*((?:附图|附表|图|表)\s*({_CAPTION_NUM_PAT}))"
+    rf"^[ \t\u00a0\u3000]*((?:附图|附表|图|表)[ \u00a0]*({_CAPTION_NUM_PAT}))"
     r"(?=$|[\s:：、.．\u4e00-\u9fff（(])(.*)$"
 )
 _EN_CAPTION_RE = re.compile(
-    rf"^[ \t]*((?:Figure|Fig\.?|Table)\s+({_CAPTION_NUM_PAT}))(?=$|[\s:：.])(.*)$",
+    rf"^[ \t\u00a0\u3000]*((?:Figure|Fig\.?|Table)[ \u00a0]+({_CAPTION_NUM_PAT}))(?=$|[\s:：.])(.*)$",
     re.IGNORECASE,
 )
-_ZH_CAPTION_BODY_VERB_RE = re.compile(
-    r"^(?:所示|显示|展示|表明|说明|列出|给出|反映|呈现|描述|对比|统计|汇总|记录|可见|可知|"
-    r"中|内|里|的|是|为|与|和|及|至|到|分别|如下|如上|用于|表示|体现|描绘|概括|包含|包括|采用|验证|"
-    r"年|月|日|个|次|台|项|条|种|倍|万|亿)"
+# Single-character prepositions/classifiers that indicate body prose ONLY when directly
+# attached to the caption number with no intervening whitespace/colon/pause
+# (e.g. "图2.2-1中展示了...", "表10.1-1个参数如下"), NOT when separated by space/tab
+# before a real title (e.g. "图2.2-1  中核控制...", "表 10.1-1\t  个人使用的...").
+_ZH_CAPTION_ATTACHED_NON_CAPTION_RE = re.compile(
+    r"^(?:中|内|里|的|是|为|与|和|及|至|到|年|月|日|个|次|台|项|条|种|倍|万|亿)"
+)
+# Unambiguous finite prose-clause starters excluded even when adjacent to an image/table.
+_ZH_CAPTION_STRONG_CLAUSE_RE = re.compile(
+    r"^(?:所示|可见|可知|如下|如上|详见|见下|参见|"
+    r"(?:显示|展示|表明|说明|列出|给出|反映|呈现|表示|描述|对比|统计|汇总|记录|汇报|总结|提供|包含|包括|体现|描绘|概括|采用|验证)[了着过]|"
+    r"[中内里](?:所示|显示|展示|表明|说明|列出|给出|反映|呈现|表示|描述|对比|统计|汇总|记录|汇报|总结|提供|包含|包括|可见|可知|所述))"
+)
+# Broader predicate/clause starters excluded on plain paragraphs lacking structural caption signals.
+_ZH_CAPTION_BODY_CLAUSE_RE = re.compile(
+    r"^(?:所示|显示|展示|表明|说明|列出|给出|反映|呈现|可见|可知|如下|如上|"
+    r"详见|见下|参见|表示|描述|对比|统计|汇总|记录|汇报|总结|提供|包含|包括|"
+    r"分别|用于|体现|描绘|概括|采用|验证|"
+    r"[中内里](?:所示|显示|展示|表明|说明|列出|给出|反映|呈现|表示|描述|对比|统计|汇总|记录|汇报|总结|提供|包含|包括|可见|可知|所述))"
 )
 _EN_CAPTION_BODY_VERB_RE = re.compile(
     r"^(?:shows?|illustrates?|depicts?|presents?|lists?|summarizes?|demonstrates?|"
@@ -111,17 +128,19 @@ _CONTINUED_CAPTION_RE = re.compile(
 )
 
 # Cross-reference patterns (in body text)
+# Tighten label-to-number whitespace to [ \u00a0] (forbidding \t and \n) so TOC/table
+# columns like "15 附表\t90" or "Table\t90" never concatenate into false references.
 _ZH_REF_RE = re.compile(
-    rf"(?P<prefix>(?:详|参)?见|如|参照)?(?P<label>附?[图表])\s*"
+    rf"(?P<prefix>(?:详|参)?见|如|参照)?(?P<label>附?[图表])[ \u00a0]*"
     rf"(?P<num>{_CAPTION_NUM_PAT})(?![A-Za-z0-9_])"
 )
 _EN_REF_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])(?P<label>Figure|Fig\.?|Table)\s+"
+    rf"(?<![A-Za-z0-9_])(?P<label>Figure|Fig\.?|Table)[ \u00a0]+"
     rf"(?P<num>{_CAPTION_NUM_PAT})(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _CHAINED_REF_RE = re.compile(
-    rf"[ \t]*(?P<sep>[、,和与及~～至到])[ \t]*(?P<num>{_COMPOUND_NUM_PAT})"
+    rf"[ \u00a0]*(?P<sep>[、,和与及~～至到])[ \u00a0]*(?P<num>{_COMPOUND_NUM_PAT})"
     r"(?![A-Za-z0-9_])"
 )
 _REF_NUM_TRAILING_UNIT_RE = re.compile(r"^[ \t]*(?:年|月|日|个|次|台|项|条|种|倍|万|亿|%|\uff05|元|℃)")
@@ -174,13 +193,8 @@ _EN_STOPWORDS = frozenset(
     }
 )
 _ROMAN_NUMERALS = frozenset({"II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII"})
-_STANDARD_CODE_PREFIXES = frozenset(
-    {
-        "GB", "ISO", "IEC", "IEEE", "RFC", "ANSI", "ASTM", "ITU", "ETSI",
-        "JIS", "DIN", "EN", "YD", "DL", "SJ", "QJ", "GJB", "TB", "JT", "NB", "SH", "HG",
-    }
-)
-_STANDARD_CODE_SUFFIX_RE = re.compile(r"^(?:/[A-Z]+)?\s*[-–—]?\s*\d+")
+_STANDARD_CODE_PREFIXES = STANDARD_CODE_PREFIXES
+_STANDARD_CODE_SUFFIX_RE = re.compile(r"^(?:/[A-Z]+|-[A-Z])?\s*[-–—]?\s*\d+")
 
 _ACRONYM_AFTER_PAREN_RE = re.compile(r"^\s*[（(]([^）)\n]{2,80})[）)]")
 _ACRONYM_NON_DEF_PAREN_RE = re.compile(
@@ -470,12 +484,84 @@ class _BlockContext:
     block: DocumentBlock
     order: int
     is_code: bool
+    is_toc: bool
     protected: list[tuple[int, int]]
     protected_starts: list[int]
     code_url: list[tuple[int, int]]
     code_url_starts: list[int]
     auto_skip: list[tuple[int, int]]
     auto_skip_starts: list[int]
+
+
+def _block_is_toc(block: DocumentBlock) -> bool:
+    return bool((block.source_meta or {}).get("is_toc"))
+
+
+def _block_has_visual(block: DocumentBlock) -> bool:
+    meta = block.source_meta or {}
+    return bool(meta.get("images")) or bool(meta.get("has_drawing"))
+
+
+def _block_is_caption_style(block: DocumentBlock) -> bool:
+    return bool((block.source_meta or {}).get("is_caption_style"))
+
+
+def _block_is_centered(block: DocumentBlock) -> bool:
+    return (block.source_meta or {}).get("alignment") == "center"
+
+
+def _table_cell_key(block: DocumentBlock) -> tuple[int, int, int] | None:
+    """Return ``(table_idx, row_idx, col_idx)`` for a coordinate-bearing ``table_cell`` block."""
+    if block.block_type != "table_cell":
+        return None
+    meta = block.source_meta or {}
+    t_idx = meta.get("table_idx")
+    r_idx = meta.get("row_idx")
+    c_idx = meta.get("col_idx")
+    if (
+        isinstance(t_idx, int)
+        and not isinstance(t_idx, bool)
+        and isinstance(r_idx, int)
+        and not isinstance(r_idx, bool)
+        and isinstance(c_idx, int)
+        and not isinstance(c_idx, bool)
+    ):
+        return (t_idx, r_idx, c_idx)
+    return None
+
+
+def _table_cell_block_sort_key(ctx: _BlockContext) -> tuple[int, int, int]:
+    """Order paragraphs within the same physical table cell by ``order_index`` then ``para_idx``."""
+    meta = ctx.block.source_meta or {}
+    para_idx = meta.get("para_idx")
+    p_key = (
+        para_idx
+        if isinstance(para_idx, int) and not isinstance(para_idx, bool)
+        else ctx.order
+    )
+    return (ctx.block.order_index, p_key, ctx.order)
+
+
+def _has_partial_protected_overlap(
+    start: int,
+    end: int,
+    ctx: _BlockContext,
+) -> bool:
+    """Return True if ``[start, end)`` overlaps a protected span without being enclosed by a single one.
+
+    Complete Word ``REF`` cross-reference fields enclose the entire label+number (e.g. ``图 3-9``)
+    and must still be checked for ``dangling_reference``.  Boundary-crossing overlaps (e.g. plain
+    ``附表`` joined with a ``PAGEREF`` field ``90``) are structural artifacts and must be skipped.
+    """
+    if not ctx.protected or start >= end:
+        return False
+    if not _overlaps_merged(start, end, ctx.protected, ctx.protected_starts):
+        return False
+    return not any(
+        ps.start <= start and end <= ps.end
+        for ps in ctx.block.protected_spans
+        if ps.start < ps.end
+    )
 
 
 @dataclass(slots=True)
@@ -659,6 +745,9 @@ def _parse_heading_from_str(
 def _try_parse_caption_line(
     line: str,
     base_offset: int,
+    *,
+    has_caption_context: bool = False,
+    is_caption_style: bool = False,
 ) -> tuple[str, str, str, int, int, bool] | None:
     """Return ``(kind, raw_label, norm_num, abs_start, abs_end, is_continued)`` if ``line`` is a caption."""
     stripped = line.strip()
@@ -677,21 +766,35 @@ def _try_parse_caption_line(
     raw_num = m.group(2)
     rest = m.group(3)
 
-    has_explicit_colon = rest.lstrip(" \t").startswith((":", "："))
-    rest_body = rest.lstrip(" \t:：、.．")
+    collapsed_len = len(_CAPTION_WS_COLLAPSE_RE.sub(" ", stripped))
+    has_explicit_colon = rest.lstrip(" \t\u00a0\u3000").startswith((":", "："))
+    has_separator = bool(rest) and rest[0] in " \t\u00a0\u3000:：、.．"
+    rest_body = rest.lstrip(" \t\u00a0\u3000:：、.．")
 
     if not has_explicit_colon:
-        if len(stripped) > 90:
+        max_len = 140 if has_caption_context else 90
+        if collapsed_len > max_len:
             return None
         if "。" in stripped:
             return None
         if rest_body:
-            if _ZH_CAPTION_BODY_VERB_RE.match(rest_body):
+            if not has_separator and _ZH_CAPTION_ATTACHED_NON_CAPTION_RE.match(rest_body):
                 return None
-            if _EN_CAPTION_BODY_VERB_RE.match(rest_body):
+            if not is_caption_style and stripped.endswith((":", "：")):
                 return None
+            if has_caption_context:
+                if not is_caption_style:
+                    if _ZH_CAPTION_STRONG_CLAUSE_RE.match(rest_body):
+                        return None
+                    if _EN_CAPTION_BODY_VERB_RE.match(rest_body):
+                        return None
+            else:
+                if _ZH_CAPTION_BODY_CLAUSE_RE.match(rest_body):
+                    return None
+                if _EN_CAPTION_BODY_VERB_RE.match(rest_body):
+                    return None
     else:
-        if len(stripped) > 140:
+        if collapsed_len > 140:
             return None
 
     label_lower = raw_label.lower()
@@ -781,6 +884,7 @@ class HardRulesChecker:
             block_order_map[block.block_id] = idx
             text = block.text or ""
             is_code = _is_fenced_code_block(text)
+            is_toc = _block_is_toc(block)
             protected = _protected_spans_for_block(block)
             code_url = [] if is_code else _collect_code_url_spans(text)
             auto_skip = _merge_spans(protected + code_url)
@@ -789,6 +893,7 @@ class HardRulesChecker:
                     block=block,
                     order=idx,
                     is_code=is_code,
+                    is_toc=is_toc,
                     protected=protected,
                     protected_starts=[s[0] for s in protected],
                     code_url=code_url,
@@ -841,11 +946,34 @@ class HardRulesChecker:
         last_caption_seq: dict[tuple[str, str], int] = {}
         caption_def_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
 
+        # Pre-compute structural caption context signals for each block:
+        # explicit caption style, centered alignment, or adjacency to a visual/table block.
+        n_ctx = len(contexts)
+        caption_context_flags: list[tuple[bool, bool]] = []
+        for idx, ctx in enumerate(contexts):
+            blk = ctx.block
+            is_cap_style = _block_is_caption_style(blk)
+            is_centered = _block_is_centered(blk)
+            has_adj = False
+            if blk.block_type == "paragraph" and not ctx.is_toc and not ctx.is_code:
+                if _block_has_visual(blk):
+                    has_adj = True
+                else:
+                    if idx > 0:
+                        prev_blk = contexts[idx - 1].block
+                        if _block_has_visual(prev_blk) or prev_blk.block_type == "table_cell":
+                            has_adj = True
+                    if not has_adj and idx + 1 < n_ctx:
+                        next_blk = contexts[idx + 1].block
+                        if _block_has_visual(next_blk) or next_blk.block_type == "table_cell":
+                            has_adj = True
+            caption_context_flags.append((is_cap_style or is_centered or has_adj, is_cap_style))
+
         # Pass 1: Headings & caption definitions in reading order
-        for ctx in contexts:
+        for idx, ctx in enumerate(contexts):
             block = ctx.block
             text = block.text or ""
-            if ctx.is_code:
+            if ctx.is_code or ctx.is_toc:
                 continue
 
             is_explicit_heading = (
@@ -868,7 +996,7 @@ class HardRulesChecker:
                         or (
                             bool(rest_after_app)
                             and (
-                                _ZH_CAPTION_BODY_VERB_RE.match(rest_after_app) is not None
+                                _ZH_CAPTION_BODY_CLAUSE_RE.match(rest_after_app) is not None
                                 or _EN_CAPTION_BODY_VERB_RE.match(rest_after_app) is not None
                             )
                         )
@@ -931,6 +1059,11 @@ class HardRulesChecker:
 
             # Caption definitions (paragraphs & multi-line PDF page blocks)
             if block.block_type in ("paragraph", "pdf_page_block") and text.strip():
+                has_cap_ctx, is_cap_style = (
+                    caption_context_flags[idx]
+                    if block.block_type == "paragraph"
+                    else (False, False)
+                )
                 line_base = 0
                 for raw_line in text.splitlines(keepends=True):
                     line_clean = raw_line.rstrip("\r\n")
@@ -946,7 +1079,12 @@ class HardRulesChecker:
                                 line_base += len(raw_line)
                                 continue
 
-                    cap = _try_parse_caption_line(line_clean, line_base)
+                    cap = _try_parse_caption_line(
+                        line_clean,
+                        line_base,
+                        has_caption_context=has_cap_ctx,
+                        is_caption_style=is_cap_style,
+                    )
                     if cap is not None:
                         kind, raw_label, norm_num, cap_start, cap_end, is_continued = cap
                         caption_def_spans[block.block_id].append((cap_start, cap_end))
@@ -969,7 +1107,7 @@ class HardRulesChecker:
         for ctx in contexts:
             block = ctx.block
             text = block.text or ""
-            if ctx.is_code or not text.strip():
+            if ctx.is_code or ctx.is_toc or not text.strip():
                 continue
             def_spans = _merge_spans(caption_def_spans.get(block.block_id, []))
             def_starts = [s[0] for s in def_spans]
@@ -1027,7 +1165,7 @@ class HardRulesChecker:
                 active_level_nums[1] = val
                 new_chapter: str | None = str(val)
             else:
-                ancestor_path = tuple(active_level_nums.get(l, 0) for l in range(1, eff_level))
+                ancestor_path = tuple(active_level_nums.get(lvl, 0) for lvl in range(1, eff_level))
                 parent_key = (parsed.scheme, "lvl", eff_level, ancestor_path)
                 full_key = (parsed.scheme, "lvl", eff_level, ancestor_path, val)
                 for lvl in list(active_level_nums.keys()):
@@ -1296,8 +1434,10 @@ class HardRulesChecker:
                 if cm is None:
                     break
                 c_start, c_end = cm.span("num")
-                if _overlaps_merged(c_start, c_end, def_spans, def_starts) or _overlaps_merged(
-                    c_start, c_end, ctx.code_url, ctx.code_url_starts
+                if (
+                    _overlaps_merged(c_start, c_end, def_spans, def_starts)
+                    or _overlaps_merged(c_start, c_end, ctx.code_url, ctx.code_url_starts)
+                    or _has_partial_protected_overlap(c_start, c_end, ctx)
                 ):
                     break
                 c_norm = _normalize_ref_num(cm.group("num"))
@@ -1312,8 +1452,10 @@ class HardRulesChecker:
         # Chinese figure/table references
         for m in _ZH_REF_RE.finditer(text):
             start, end = m.span()
-            if _overlaps_merged(start, end, def_spans, def_starts) or _overlaps_merged(
-                start, end, ctx.code_url, ctx.code_url_starts
+            if (
+                _overlaps_merged(start, end, def_spans, def_starts)
+                or _overlaps_merged(start, end, ctx.code_url, ctx.code_url_starts)
+                or _has_partial_protected_overlap(m.start("label"), m.end("num"), ctx)
             ):
                 continue
             prefix = m.group("prefix") or ""
@@ -1347,8 +1489,10 @@ class HardRulesChecker:
         # English Figure/Fig./Table references
         for m in _EN_REF_RE.finditer(text):
             start, end = m.span()
-            if _overlaps_merged(start, end, def_spans, def_starts) or _overlaps_merged(
-                start, end, ctx.code_url, ctx.code_url_starts
+            if (
+                _overlaps_merged(start, end, def_spans, def_starts)
+                or _overlaps_merged(start, end, ctx.code_url, ctx.code_url_starts)
+                or _has_partial_protected_overlap(m.start("label"), m.end("num"), ctx)
             ):
                 continue
             label_lower = m.group("label").lower()
@@ -1396,7 +1540,7 @@ class HardRulesChecker:
         grouped: dict[str, list[_TermOccurrence]] = defaultdict(list)
 
         for ctx in contexts:
-            if ctx.is_code:
+            if ctx.is_code or ctx.is_toc:
                 continue
             text = ctx.block.text or ""
             if not text:
@@ -1548,7 +1692,7 @@ class HardRulesChecker:
         for ctx in contexts:
             block = ctx.block
             text = block.text or ""
-            if ctx.is_code or not text:
+            if ctx.is_code or ctx.is_toc or not text:
                 continue
 
             if block.block_type == "heading" or block.heading_level is not None:
@@ -1603,7 +1747,7 @@ class HardRulesChecker:
         issues: list[DraftIssue] = []
 
         for ctx in contexts:
-            if ctx.is_code:
+            if ctx.is_code or ctx.is_toc:
                 continue
             text = ctx.block.text or ""
             if not text:
@@ -1700,9 +1844,10 @@ class HardRulesChecker:
 
     def _check_punctuation_and_width(self, contexts: list[_BlockContext]) -> list[DraftIssue]:
         issues: list[DraftIssue] = []
+        cell_groups: dict[tuple[int, int, int], list[_BlockContext]] = {}
 
         for ctx in contexts:
-            if ctx.is_code:
+            if ctx.is_code or ctx.is_toc:
                 continue
             text = ctx.block.text or ""
             if not text:
@@ -1721,13 +1866,11 @@ class HardRulesChecker:
                     issues=issues,
                 )
 
-            self._check_unclosed_brackets(
-                block_id=ctx.block.block_id,
-                text=text,
-                skip_spans=ctx.auto_skip,
-                skip_starts=ctx.auto_skip_starts,
-                issues=issues,
-            )
+            cell_key = _table_cell_key(ctx.block)
+            if cell_key is not None:
+                cell_groups.setdefault(cell_key, []).append(ctx)
+            else:
+                self._check_unclosed_brackets_group([ctx], issues)
 
             self._check_fullwidth_digits(
                 block_id=ctx.block.block_id,
@@ -1736,6 +1879,10 @@ class HardRulesChecker:
                 skip_starts=ctx.auto_skip_starts,
                 issues=issues,
             )
+
+        for group in cell_groups.values():
+            group.sort(key=_table_cell_block_sort_key)
+            self._check_unclosed_brackets_group(group, issues)
 
         return issues
 
@@ -1840,137 +1987,147 @@ class HardRulesChecker:
                     )
                 )
 
-    def _check_unclosed_brackets(
+    def _check_unclosed_brackets_group(
         self,
-        *,
-        block_id: str,
-        text: str,
-        skip_spans: list[tuple[int, int]],
-        skip_starts: list[int],
+        group: list[_BlockContext],
         issues: list[DraftIssue],
     ) -> None:
-        stack: list[tuple[str, int]] = []
-        straight_quote_positions: list[int] = []
+        stack: list[tuple[str, str, int]] = []
+        straight_quote_positions: list[tuple[str, int]] = []
 
-        for idx, ch in enumerate(text):
-            if _overlaps_merged(idx, idx + 1, skip_spans, skip_starts):
+        for ctx in group:
+            if ctx.is_code or ctx.is_toc:
                 continue
-
-            if ch == '"':
-                # Ignore inch notation like 19" or 5.5" only when no straight quote is currently open
-                if (
-                    len(straight_quote_positions) % 2 == 0
-                    and idx > 0
-                    and text[idx - 1].isdigit()
-                ):
-                    continue
-                straight_quote_positions.append(idx)
+            text = ctx.block.text or ""
+            if not text:
                 continue
+            block_id = ctx.block.block_id
+            skip_spans = ctx.auto_skip
+            skip_starts = ctx.auto_skip_starts
 
-            if ch == "’":
-                prev_is_ascii_alpha = (
-                    idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha()
-                )
-                prev_is_ascii_alnum = (
-                    idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalnum()
-                )
-                next_is_ascii_alpha = (
-                    idx + 1 < len(text)
-                    and text[idx + 1].isascii()
-                    and text[idx + 1].isalpha()
-                )
-                has_open_single_quote = any(item[0] == "‘" for item in stack)
-                # Ignore Word smart apostrophes in English contractions/possessives
-                # (e.g. don’t, Shannon’s, RS-485’s, even inside ‘...’, or users’ when no ‘ is open).
-                if (prev_is_ascii_alnum and next_is_ascii_alpha) or (
-                    prev_is_ascii_alpha and not has_open_single_quote
-                ):
+            for local_idx, ch in enumerate(text):
+                if _overlaps_merged(local_idx, local_idx + 1, skip_spans, skip_starts):
                     continue
 
-            if ch in _BRACKET_PAIRS:
-                stack.append((ch, idx))
-            elif ch in _CLOSER_TO_OPENER:
-                expected_open = _CLOSER_TO_OPENER[ch]
-                if stack and stack[-1][0] == expected_open:
-                    stack.pop()
+                if ch == '"':
+                    # Ignore inch notation like 19" or 5.5" only when no straight quote is currently open
+                    if (
+                        len(straight_quote_positions) % 2 == 0
+                        and local_idx > 0
+                        and text[local_idx - 1].isdigit()
+                    ):
+                        continue
+                    straight_quote_positions.append((block_id, local_idx))
                     continue
 
-                # Check for cross-width mismatch on top of stack (e.g., "（...)" or "(...）")
-                if stack and _CROSS_WIDTH_PARTNERS.get(stack[-1][0]) == ch:
-                    open_ch, _open_idx = stack.pop()
+                if ch == "’":
+                    prev_is_ascii_alpha = (
+                        local_idx > 0
+                        and text[local_idx - 1].isascii()
+                        and text[local_idx - 1].isalpha()
+                    )
+                    prev_is_ascii_alnum = (
+                        local_idx > 0
+                        and text[local_idx - 1].isascii()
+                        and text[local_idx - 1].isalnum()
+                    )
+                    next_is_ascii_alpha = (
+                        local_idx + 1 < len(text)
+                        and text[local_idx + 1].isascii()
+                        and text[local_idx + 1].isalpha()
+                    )
+                    has_open_single_quote = any(item[0] == "‘" for item in stack)
+                    # Ignore Word smart apostrophes in English contractions/possessives
+                    # (e.g. don’t, Shannon’s, RS-485’s, even inside ‘...’, or users’ when no ‘ is open).
+                    if (prev_is_ascii_alnum and next_is_ascii_alpha) or (
+                        prev_is_ascii_alpha and not has_open_single_quote
+                    ):
+                        continue
+
+                if ch in _BRACKET_PAIRS:
+                    stack.append((ch, block_id, local_idx))
+                elif ch in _CLOSER_TO_OPENER:
+                    expected_open = _CLOSER_TO_OPENER[ch]
+                    if stack and stack[-1][0] == expected_open:
+                        stack.pop()
+                        continue
+
+                    # Check for cross-width mismatch on top of stack (e.g., "（...)" or "(...）")
+                    if stack and _CROSS_WIDTH_PARTNERS.get(stack[-1][0]) == ch:
+                        open_ch, _open_block_id, _open_idx = stack.pop()
+                        issues.append(
+                            DraftIssue(
+                                block_id=block_id,
+                                start_offset=local_idx,
+                                end_offset=local_idx + 1,
+                                original_text=ch,
+                                suggested_text="",
+                                category="punctuation",
+                                severity="warning",
+                                source="hard_rule",
+                                reason=f"括号全半角不匹配：左括号“{open_ch}”与右括号“{ch}”不成对",
+                                is_paragraph_level=False,
+                                confidence=0.92,
+                                rule_code="unclosed_bracket",
+                            )
+                        )
+                        continue
+
+                    # Search deeper in stack for matching opener
+                    match_pos: int | None = None
+                    for pos in range(len(stack) - 1, -1, -1):
+                        if stack[pos][0] == expected_open:
+                            match_pos = pos
+                            break
+
+                    if match_pos is not None:
+                        # Report intervening unclosed openers above match_pos
+                        while len(stack) - 1 > match_pos:
+                            u_ch, u_block_id, u_idx = stack.pop()
+                            issues.append(
+                                DraftIssue(
+                                    block_id=u_block_id,
+                                    start_offset=u_idx,
+                                    end_offset=u_idx + 1,
+                                    original_text=u_ch,
+                                    suggested_text="",
+                                    category="punctuation",
+                                    severity="warning",
+                                    source="hard_rule",
+                                    reason=f"成对符号未闭合：“{u_ch}”缺少对应的“{_BRACKET_PAIRS[u_ch]}”",
+                                    is_paragraph_level=False,
+                                    confidence=0.90,
+                                    rule_code="unclosed_bracket",
+                                )
+                            )
+                        stack.pop()
+                        continue
+
+                    # Allow common numbered/lettered list markers like "1)" or "a)" or "1）"
+                    if ch in {")", "）"} and _LIST_CLOSER_PREFIX_RE.search(text[:local_idx]):
+                        continue
+
                     issues.append(
                         DraftIssue(
                             block_id=block_id,
-                            start_offset=idx,
-                            end_offset=idx + 1,
+                            start_offset=local_idx,
+                            end_offset=local_idx + 1,
                             original_text=ch,
                             suggested_text="",
                             category="punctuation",
                             severity="warning",
                             source="hard_rule",
-                            reason=f"括号全半角不匹配：左括号“{open_ch}”与右括号“{ch}”不成对",
+                            reason=f"多余或未匹配的闭合符号：“{ch}”缺少对应的“{expected_open}”",
                             is_paragraph_level=False,
-                            confidence=0.92,
+                            confidence=0.90,
                             rule_code="unclosed_bracket",
                         )
                     )
-                    continue
 
-                # Search deeper in stack for matching opener
-                match_pos: int | None = None
-                for pos in range(len(stack) - 1, -1, -1):
-                    if stack[pos][0] == expected_open:
-                        match_pos = pos
-                        break
-
-                if match_pos is not None:
-                    # Report intervening unclosed openers above match_pos
-                    while len(stack) - 1 > match_pos:
-                        u_ch, u_idx = stack.pop()
-                        issues.append(
-                            DraftIssue(
-                                block_id=block_id,
-                                start_offset=u_idx,
-                                end_offset=u_idx + 1,
-                                original_text=u_ch,
-                                suggested_text="",
-                                category="punctuation",
-                                severity="warning",
-                                source="hard_rule",
-                                reason=f"成对符号未闭合：“{u_ch}”缺少对应的“{_BRACKET_PAIRS[u_ch]}”",
-                                is_paragraph_level=False,
-                                confidence=0.90,
-                                rule_code="unclosed_bracket",
-                            )
-                        )
-                    stack.pop()
-                    continue
-
-                # Allow common numbered/lettered list markers like "1)" or "a)" or "1）"
-                if ch in {")", "）"} and _LIST_CLOSER_PREFIX_RE.search(text[:idx]):
-                    continue
-
-                issues.append(
-                    DraftIssue(
-                        block_id=block_id,
-                        start_offset=idx,
-                        end_offset=idx + 1,
-                        original_text=ch,
-                        suggested_text="",
-                        category="punctuation",
-                        severity="warning",
-                        source="hard_rule",
-                        reason=f"多余或未匹配的闭合符号：“{ch}”缺少对应的“{expected_open}”",
-                        is_paragraph_level=False,
-                        confidence=0.90,
-                        rule_code="unclosed_bracket",
-                    )
-                )
-
-        for open_ch, open_idx in stack:
+        for open_ch, open_block_id, open_idx in stack:
             issues.append(
                 DraftIssue(
-                    block_id=block_id,
+                    block_id=open_block_id,
                     start_offset=open_idx,
                     end_offset=open_idx + 1,
                     original_text=open_ch,
@@ -1986,10 +2143,10 @@ class HardRulesChecker:
             )
 
         if len(straight_quote_positions) % 2 == 1:
-            q_idx = straight_quote_positions[-1]
+            q_block_id, q_idx = straight_quote_positions[-1]
             issues.append(
                 DraftIssue(
-                    block_id=block_id,
+                    block_id=q_block_id,
                     start_offset=q_idx,
                     end_offset=q_idx + 1,
                     original_text='"',

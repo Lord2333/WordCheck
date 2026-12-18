@@ -685,5 +685,606 @@ def test_appendix_leadin_paragraph_does_not_hijack_chapter_context():
     )
 
 
+def test_space_and_tab_separated_captions_with_leading_zhong_or_ge_zero_false_positives():
+    blocks_ch2_3 = [
+        make_block("h2", "第2章 区域概况", block_type="heading", heading_level=1),
+        make_block("c2_1", "图2.2-1  中核控制山东分公司所在地区域位置"),
+        make_block("c2_2", "图2.2-2  中核控制山东分公司周边敏感目标分布"),
+        make_block("p2", "项目所在地理位置见图2.2-1，周边敏感点分布见图2.2-2。"),
+        make_block("h3", "第3章 总平面布置", block_type="heading", heading_level=1),
+        make_block("c3_1", "图 3.1-1\t  中核控制山东分公司总平面布置图"),
+        make_block("p3", "厂区总体平面布局见图 3.1-1。"),
+    ]
+    issues_ch2_3 = HardRulesChecker().check(blocks_ch2_3)
+    _assert_issue_invariants(blocks_ch2_3, issues_ch2_3)
+    assert issues_ch2_3 == []
+
+    blocks_ch10 = [
+        make_block("h10", "第10章 个体防护", block_type="heading", heading_level=1),
+        make_block("c10_1", "表 10.1-1\t  个人使用的职业病防护用品配备情况一览表"),
+        make_block("p10", "各岗位防护用品配备情况见表 10.1-1。"),
+    ]
+    issues_ch10 = HardRulesChecker().check(blocks_ch10)
+    _assert_issue_invariants(blocks_ch10, issues_ch10)
+    assert issues_ch10 == []
+
+    # Space-separated captions starting with single-char 是/为 (e.g. 是否..., 为期...) must parse
+    # cleanly on plain paragraphs (single-char 是/为 only reject when directly attached).
+    blocks_ch5 = [
+        make_block("h5", "第5章 标准符合性", block_type="heading", heading_level=1),
+        make_block("c5_t1", "表 5-1  是否满足职业卫生标准汇总表"),
+        make_block("c5_f1", "图 5-1  为期三年的噪声监测趋势图"),
+        make_block("p5", "标准符合性详见表 5-1，历年监测走势见图 5-1。"),
+    ]
+    issues_ch5 = HardRulesChecker().check(blocks_ch5)
+    _assert_issue_invariants(blocks_ch5, issues_ch5)
+    assert issues_ch5 == []
+
+
+def test_attached_preposition_classifier_and_clause_prose_not_treated_as_captions():
+    # When captions are NOT defined, prose lines starting with label+attached particle/clause
+    # or ending with a lead-in colon must NOT register as captions, so body references remain dangling.
+    blocks_undef = [
+        make_block("h2", "第2章 系统设计", block_type="heading", heading_level=1),
+        make_block("p_attached_zh", "图2.2-1中展示了系统架构"),
+        make_block("p_attached_ge", "表10.1-1个参数如下"),
+        make_block("p_attached_shi", "表5-2是核心配置参数"),
+        make_block("p_attached_wei", "图5-2为整体拓扑结构"),
+        make_block("p_clause_period", "图2.2-1所示为整体布局。"),
+        make_block("p_plain_trailing_colon", "表 3-1 车间主要检测结果："),
+        make_block("p_ref", "综合情况详见图2.2-1、图5-2、表10.1-1、表5-2及表 3-1。"),
+    ]
+    issues_undef = HardRulesChecker().check(blocks_undef)
+    _assert_issue_invariants(blocks_undef, issues_undef)
+    assert all(
+        i.rule_code not in {"caption_duplicate", "caption_skip", "caption_chapter_mismatch"}
+        for i in issues_undef
+    )
+    dangling_p_ref = {
+        i.original_text
+        for i in issues_undef
+        if i.block_id == "p_ref" and i.rule_code == "dangling_reference"
+    }
+    assert any("2.2-1" in t for t in dangling_p_ref)
+    assert any("5-2" in t for t in dangling_p_ref)
+    assert any("10.1-1" in t for t in dangling_p_ref)
+    assert any("3-1" in t for t in dangling_p_ref)
+    # Plain-paragraph trailing-colon lead-in itself is treated as a body reference (not a caption)
+    assert any(
+        i.block_id == "p_plain_trailing_colon"
+        and i.rule_code == "dangling_reference"
+        and "3-1" in i.original_text
+        for i in issues_undef
+    )
+
+    # When the real captions ARE defined, the same prose lines must NOT trigger caption_duplicate.
+    blocks_def = [
+        make_block("h2", "第2章 系统设计", block_type="heading", heading_level=1),
+        make_block("c_f", "图2.2-1  中核控制山东分公司所在地区域位置"),
+        make_block("p_attached_zh", "图2.2-1中展示了系统架构"),
+        make_block("p_clause_period", "图2.2-1所示为整体布局。"),
+    ]
+    issues_def = HardRulesChecker().check(blocks_def)
+    _assert_issue_invariants(blocks_def, issues_def)
+    assert issues_def == []
+
+
+def test_wide_space_aligned_caption_uses_collapsed_length():
+    wide_caption_1 = "表15-1" + (" " * 60) + "中核控制山东分公司职业病危害现状评价检测结果汇总一览表"
+    wide_caption_2 = "表15-2" + (" " * 80) + "职业病危害现状汇总表"
+    long_prose_after_collapse = "表15-9 " + ("这是一段即使折叠空白后依然超过九十个字符的普通正文说明段落" * 4)
+    assert len(wide_caption_1) > 90
+    assert len(wide_caption_2) > 90
+    assert len(long_prose_after_collapse) > 90
+
+    blocks = [
+        make_block("h15", "第15章 汇总", block_type="heading", heading_level=1),
+        make_block("c15_1", wide_caption_1),
+        make_block("c15_2", wide_caption_2),
+        make_block("p15", "现状评价汇总数据详见表15-1及表15-2。"),
+        make_block("p15_long", long_prose_after_collapse),
+    ]
+    issues = HardRulesChecker().check(blocks)
+    _assert_issue_invariants(blocks, issues)
+    assert all(i.block_id not in {"h15", "c15_1", "c15_2", "p15"} for i in issues)
+    # Over-90-char body prose starting with 表15-9 is still excluded as a caption and flagged as dangling ref
+    assert any(
+        i.block_id == "p15_long" and i.rule_code == "dangling_reference" and "15-9" in i.original_text
+        for i in issues
+    )
+
+
+def test_structural_caption_context_allows_visual_table_centered_and_caption_style():
+    blocks = [
+        make_block("h3", "第3章 现场调查", block_type="heading", heading_level=1),
+        # Adjacent to has_drawing visual block -> allows title starting with 展示
+        make_block("img_draw", "", editable=False, source_meta={"has_drawing": True}),
+        make_block("c_f1", "图 3-1  展示大厅平面布置图"),
+        # Adjacent to images visual block -> allows title starting with 显示
+        make_block(
+            "img_pic",
+            "",
+            editable=False,
+            source_meta={"images": [{"media_name": "image1.png", "content_type": "image/png"}]},
+        ),
+        make_block("c_f2", "图 3-2  显示屏安装位置示意图"),
+        # alignment="center" -> allows title starting with multi-char clause word 反映
+        make_block("c_f3", "图 3-3  反映厂区周边敏感目标分布图", source_meta={"alignment": "center"}),
+        # is_caption_style=True -> allows title starting with 统计
+        make_block("c_t1", "表 3-1  统计汇总一览表", source_meta={"is_caption_style": True}),
+        # Adjacent to table_cell -> allows title starting with 对比
+        make_block("c_t2", "表 3-2  对比分析结果表"),
+        make_block("tc1", "项目", block_type="table_cell"),
+        # Valid references to all 5 captions
+        make_block("p_ok", "详见图 3-1、3-2、3-3 及表 3-1、3-2。"),
+        # Negative guard: explicit prose sentence adjacent to a drawing must STILL be rejected
+        make_block("p_prose_near_img", "图 3-9 展示了不存在的拓扑结构。"),
+        make_block("img_draw2", "", editable=False, source_meta={"has_drawing": True}),
+    ]
+    issues = HardRulesChecker().check(blocks)
+    _assert_issue_invariants(blocks, issues)
+
+    # All 5 structurally-signaled captions and valid references produce zero issues
+    assert all(
+        i.block_id not in {"c_f1", "c_f2", "c_f3", "c_t1", "c_t2", "p_ok"}
+        for i in issues
+    )
+    # Prose sentence next to drawing is still detected as dangling reference
+    assert any(
+        i.block_id == "p_prose_near_img"
+        and i.rule_code == "dangling_reference"
+        and "3-9" in i.original_text
+        for i in issues
+    )
+
+
+def test_toc_blocks_tab_separated_and_partial_protected_spans_avoid_dangling_ref_fp():
+    blocks = [
+        # TOC blocks must be ignored in Pass 1, Pass 2, and non-structural rules
+        make_block(
+            "toc1",
+            "15 附表\t90",
+            protected_spans=[ProtectedSpan(start=6, end=8, kind="field")],
+            source_meta={"is_toc": True, "style_id": "TOC1"},
+        ),
+        make_block(
+            "toc2",
+            "表 6.2-2 职业病危害因素检测结果目录项 (500Mpa, RTOS)\t45",
+            protected_spans=[ProtectedSpan(start=36, end=38, kind="field")],
+            source_meta={"is_toc": True, "style_id": "TOC2"},
+        ),
+        make_block("h6", "第6章 监测与评价", block_type="heading", heading_level=1),
+        # Non-TOC tab-separated lines with protected page numbers -> must NOT join across \t
+        make_block(
+            "p_tab_field",
+            "15 附表\t90",
+            protected_spans=[ProtectedSpan(start=6, end=8, kind="field")],
+        ),
+        make_block("p_bare_zh_tab", "附表\t90"),
+        # Non-TOC space-separated line where ONLY page number is inside a protected_span
+        # (boundary-crossing partial overlap, unlike a complete Word REF field) -> must NOT fire
+        make_block(
+            "p_space_partial_field",
+            "15 附表 90",
+            protected_spans=[ProtectedSpan(start=6, end=8, kind="field")],
+        ),
+        # English tab-separated line must also NOT join across \t
+        make_block("p_en_tab", "Table\t90"),
+        # Real missing reference MUST still be detected
+        make_block("p_real_dangling", "车间现场检测结果见表6.2-2。"),
+    ]
+    issues = HardRulesChecker().check(blocks, enabled_rules={"undefined_acronym": True})
+    _assert_issue_invariants(blocks, issues)
+
+    assert all(
+        i.block_id
+        not in {
+            "toc1",
+            "toc2",
+            "p_tab_field",
+            "p_bare_zh_tab",
+            "p_space_partial_field",
+            "p_en_tab",
+        }
+        for i in issues
+    )
+    dangling = [i for i in issues if i.rule_code == "dangling_reference"]
+    assert len(dangling) == 1
+    assert dangling[0].block_id == "p_real_dangling"
+    assert dangling[0].original_text == "见表6.2-2"
+
+
+def test_docx_toc_visual_caption_end_to_end_integration(tmp_path: Path):
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    v_ns = "urn:schemas-microsoft-com:vml"
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>"""
+    rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+    doc_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"""
+    styles_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="{w_ns}">
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="TOC1">
+    <w:name w:val="toc 1"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Caption">
+    <w:name w:val="caption"/>
+  </w:style>
+</w:styles>"""
+    document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{w_ns}" xmlns:v="{v_ns}">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="TOC1"/></w:pPr>
+      <w:r><w:t>15 附表</w:t></w:r>
+      <w:r><w:tab/></w:r>
+      <w:fldSimple w:instr=" PAGEREF _Toc1 \\h "><w:r><w:t>90</w:t></w:r></w:fldSimple>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>第2章 区域概况</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:pict><v:shape style="width:120pt;height:60pt"><v:textbox><w:txbxContent><w:p><w:r><w:t>工艺流程图</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="center"/></w:pPr>
+      <w:r><w:t xml:space="preserve">图2.2-1  中核控制山东分公司所在地区域位置</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:pict><v:shape style="width:120pt;height:60pt"/></w:pict></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">图2.2-2  展示大厅总平面布置图</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Caption"/></w:pPr>
+      <w:r><w:t>表 2.2-1</w:t></w:r>
+      <w:r><w:tab/></w:r>
+      <w:r><w:t xml:space="preserve">  统计汇总一览表</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>详见图2.2-1、图2.2-2、表 2.2-1，以及缺失的表6.2-2。</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"""
+
+    docx_path = tmp_path / "toc_visual_captions.docx"
+    with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/_rels/document.xml.rels", doc_rels)
+        zf.writestr("word/styles.xml", styles_xml)
+        zf.writestr("word/document.xml", document_xml)
+
+    parsed = parse_docx(docx_path)
+    issues = HardRulesChecker().check(parsed.blocks)
+    _assert_issue_invariants(parsed.blocks, issues)
+
+    assert len(issues) == 1
+    assert issues[0].rule_code == "dangling_reference"
+    assert issues[0].original_text == "表6.2-2"
+
+
+def test_table_cell_multiparagraph_brackets_balanced_across_paragraphs_and_unclosed_still_flagged():
+    blocks = [
+        # Cell (0, 1, 2): Chinese parentheses balanced across 2 paragraphs -> 0 unclosed_bracket
+        make_block(
+            "cell_ok_paren_0",
+            "火焰钎焊（燃料为天然",
+            block_type="table_cell",
+            order_index=10,
+            source_meta={"table_idx": 0, "row_idx": 1, "col_idx": 2, "para_idx": 0},
+        ),
+        make_block(
+            "cell_ok_paren_1",
+            "气，由市政供气管道供给）",
+            block_type="table_cell",
+            order_index=11,
+            source_meta={"table_idx": 0, "row_idx": 1, "col_idx": 2, "para_idx": 1},
+        ),
+        # Cell (0, 1, 3): Book title quotes balanced across 2 paragraphs -> 0 unclosed_bracket
+        make_block(
+            "cell_ok_book_0",
+            "GBZ/T300.60-2017《工作场所空气有毒物质测定 第60部分：戊烷、己烷、",
+            block_type="table_cell",
+            order_index=20,
+            source_meta={"table_idx": 0, "row_idx": 1, "col_idx": 3, "para_idx": 0},
+        ),
+        make_block(
+            "cell_ok_book_1",
+            "和壬烷》",
+            block_type="table_cell",
+            order_index=21,
+            source_meta={"table_idx": 0, "row_idx": 1, "col_idx": 3, "para_idx": 1},
+        ),
+        # Cell (0, 2, 0): Non-contiguous & out-of-order input blocks sorted by order_index -> 0 unclosed_bracket
+        make_block(
+            "cell_ooo_1",
+            "尾段闭合）",
+            block_type="table_cell",
+            order_index=31,
+            source_meta={"table_idx": 0, "row_idx": 2, "col_idx": 0, "para_idx": 1},
+        ),
+        make_block(
+            "cell_interleaved",
+            "独立正常单元格",
+            block_type="table_cell",
+            order_index=32,
+            source_meta={"table_idx": 0, "row_idx": 2, "col_idx": 1, "para_idx": 0},
+        ),
+        make_block(
+            "cell_ooo_0",
+            "首段开启（内容",
+            block_type="table_cell",
+            order_index=30,
+            source_meta={"table_idx": 0, "row_idx": 2, "col_idx": 0, "para_idx": 0},
+        ),
+        # Cell (0, 3, 1): Real unclosed bracket in same cell -> flagged at exact original block_id & offset
+        make_block(
+            "cell_unclosed_0",
+            "坐姿：手工作业（正常情况下，",
+            block_type="table_cell",
+            order_index=40,
+            source_meta={"table_idx": 0, "row_idx": 3, "col_idx": 1, "para_idx": 0},
+        ),
+        make_block(
+            "cell_unclosed_1",
+            "如打字、缝纫等",
+            block_type="table_cell",
+            order_index=41,
+            source_meta={"table_idx": 0, "row_idx": 3, "col_idx": 1, "para_idx": 1},
+        ),
+        # Cell (0, 4, 1): Cross-width mismatch across paragraphs in same cell -> anchored to closer
+        make_block(
+            "cell_cross_width_0",
+            "自动氩弧焊机（型号",
+            block_type="table_cell",
+            order_index=50,
+            source_meta={"table_idx": 0, "row_idx": 4, "col_idx": 1, "para_idx": 0},
+        ),
+        make_block(
+            "cell_cross_width_1",
+            "艾美特)",
+            block_type="table_cell",
+            order_index=51,
+            source_meta={"table_idx": 0, "row_idx": 4, "col_idx": 1, "para_idx": 1},
+        ),
+        # Different cells (0, 5, 2) vs (0, 6, 2) must NEVER balance each other
+        make_block(
+            "cell_diff_row_a",
+            "甲单元格（未闭合",
+            block_type="table_cell",
+            order_index=60,
+            source_meta={"table_idx": 0, "row_idx": 5, "col_idx": 2, "para_idx": 0},
+        ),
+        make_block(
+            "cell_diff_row_b",
+            "乙单元格闭合）",
+            block_type="table_cell",
+            order_index=61,
+            source_meta={"table_idx": 0, "row_idx": 6, "col_idx": 2, "para_idx": 0},
+        ),
+        # table_cell blocks lacking cell coordinates must NEVER be grouped together
+        make_block(
+            "cell_nometa_a",
+            "无坐标甲（",
+            block_type="table_cell",
+            order_index=70,
+        ),
+        make_block(
+            "cell_nometa_b",
+            "无坐标乙）",
+            block_type="table_cell",
+            order_index=71,
+        ),
+    ]
+
+    issues = HardRulesChecker().check(blocks)
+    _assert_issue_invariants(blocks, issues)
+
+    unclosed = [i for i in issues if i.rule_code == "unclosed_bracket"]
+    flagged = {(i.block_id, i.start_offset, i.original_text) for i in unclosed}
+
+    # Balanced same-cell multi-paragraph pairs (including out-of-order) must produce 0 issues
+    for ok_id in (
+        "cell_ok_paren_0",
+        "cell_ok_paren_1",
+        "cell_ok_book_0",
+        "cell_ok_book_1",
+        "cell_ooo_0",
+        "cell_ooo_1",
+        "cell_interleaved",
+    ):
+        assert all(i.block_id != ok_id for i in unclosed), f"Unexpected FP on {ok_id}"
+
+    # Real unclosed / cross-width / cross-cell / no-meta brackets must be anchored accurately
+    assert flagged == {
+        ("cell_unclosed_0", 7, "（"),
+        ("cell_cross_width_1", 3, ")"),
+        ("cell_diff_row_a", 4, "（"),
+        ("cell_diff_row_b", 6, "）"),
+        ("cell_nometa_a", 4, "（"),
+        ("cell_nometa_b", 4, "）"),
+    }
+
+    # Nested unclosed bracket + straight quote + is_toc exclusion inside same cell
+    nested_blocks = [
+        make_block(
+            "nest_0",
+            '外层（内层《未闭合，带"引号开始',
+            block_type="table_cell",
+            order_index=0,
+            source_meta={"table_idx": 1, "row_idx": 0, "col_idx": 0, "para_idx": 0},
+        ),
+        make_block(
+            "nest_toc",
+            "忽略目录行》）",
+            block_type="table_cell",
+            order_index=1,
+            source_meta={"table_idx": 1, "row_idx": 0, "col_idx": 0, "para_idx": 1, "is_toc": True},
+        ),
+        make_block(
+            "nest_1",
+            '引号结束"与外层闭合）',
+            block_type="table_cell",
+            order_index=2,
+            source_meta={"table_idx": 1, "row_idx": 0, "col_idx": 0, "para_idx": 2},
+        ),
+        make_block(
+            "quote_unclosed_0",
+            '首段未闭合"引号',
+            block_type="table_cell",
+            order_index=3,
+            source_meta={"table_idx": 1, "row_idx": 0, "col_idx": 1, "para_idx": 0},
+        ),
+        make_block(
+            "quote_unclosed_1",
+            "次段无闭合引号",
+            block_type="table_cell",
+            order_index=4,
+            source_meta={"table_idx": 1, "row_idx": 0, "col_idx": 1, "para_idx": 1},
+        ),
+    ]
+    nested_issues = HardRulesChecker().check(nested_blocks)
+    _assert_issue_invariants(nested_blocks, nested_issues)
+    nested_unclosed = {
+        (i.block_id, i.start_offset, i.original_text)
+        for i in nested_issues
+        if i.rule_code == "unclosed_bracket"
+    }
+    assert nested_unclosed == {
+        ("nest_0", 5, "《"),
+        ("quote_unclosed_0", 5, '"'),
+    }
+
+
+def test_docx_merged_table_cells_bracket_balance_integration(tmp_path: Path):
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"""
+    rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+    # Row 0: col_span=2 merged cell with 2 balanced paragraphs.
+    # Row 1: col 0 has vMerge="restart" (row_span=2) with 2 balanced paragraphs; col 1 has unclosed "（".
+    # Row 2: col 0 has vMerge continue (empty); col 1 has stray "）" (must NOT balance Row 1 col 1!).
+    document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="{w_ns}">
+  <w:body>
+    <w:tbl>
+      <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+          <w:p><w:r><w:t>横向合并单元格（首段内容</w:t></w:r></w:p>
+          <w:p><w:r><w:t>次段闭合）</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:vMerge w:val="restart"/></w:tcPr>
+          <w:p><w:r><w:t>纵向合并《工业企业设计卫生标准</w:t></w:r></w:p>
+          <w:p><w:r><w:t>第1部分》</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>相邻单元格上行（缺闭合</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:vMerge/></w:tcPr>
+          <w:p/>
+        </w:tc>
+        <w:tc>
+          <w:p><w:r><w:t>相邻单元格下行多闭合）</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"""
+
+    docx_path = tmp_path / "merged_cells_brackets.docx"
+    with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document_xml)
+
+    parsed = parse_docx(docx_path)
+    issues = HardRulesChecker().check(parsed.blocks)
+    _assert_issue_invariants(parsed.blocks, issues)
+
+    unclosed = [i for i in issues if i.rule_code == "unclosed_bracket"]
+    block_map = {b.block_id: b for b in parsed.blocks}
+    assert [(block_map[i.block_id].text, i.start_offset, i.original_text) for i in unclosed] == [
+        ("相邻单元格上行（缺闭合", 7, "（"),
+        ("相邻单元格下行多闭合）", 10, "）"),
+    ]
+
+
+def test_undefined_acronym_skips_gbz_ws_aq_hj_standard_codes():
+    import re
+
+    from app.engine.standard_prefixes import (
+        STANDARD_CODE_PREFIX_REGEX_ALT,
+        STANDARD_CODE_PREFIXES,
+    )
+
+    assert {"GBZ", "WS", "AQ", "HJ", "JJG", "JJF", "HAF", "HAD", "JGJ", "CJJ"}.issubset(
+        STANDARD_CODE_PREFIXES
+    )
+    branches = STANDARD_CODE_PREFIX_REGEX_ALT.split("|")
+    bases = [re.match(r"^[A-Z/]+", branch).group(0) for branch in branches]  # type: ignore[union-attr]
+    assert bases.index("ISO/IEC") < bases.index("ISO")
+    assert bases.index("GBZ") < bases.index("GB")
+    assert bases.index("GJB") < bases.index("GB")
+    assert all(len(bases[i]) >= len(bases[i + 1]) for i in range(len(bases) - 1))
+
+    blocks = [
+        make_block(
+            "p_std",
+            "依据 GBZ 331-2024、GBZ/T 196-2025、GBZ/T300.60-2017、WS/T 754、"
+            "WS/T751-2015、AQ 3013、HJ 2.2、JJG 188、JJF 1059、HAF 003、"
+            "HAD 102/01、EJ/T 1042、YY/T 0287、DB 11/T 1234、JGJ 146、CJJ 1、"
+            "SL 352、SY/T 6276、MH/T 4001 执行评估。",
+            order_index=0,
+        ),
+        make_block(
+            "p_undef",
+            "边缘控制器采用 RTOS 调度，并经由 WS 接口回传数据。",
+            order_index=1,
+        ),
+    ]
+    issues = HardRulesChecker().check(blocks, enabled_rules={"undefined_acronym": True})
+    _assert_issue_invariants(blocks, issues)
+
+    acronyms = [i for i in issues if i.rule_code == "undefined_acronym"]
+    assert [(i.block_id, i.original_text) for i in acronyms] == [
+        ("p_undef", "RTOS"),
+        ("p_undef", "WS"),
+    ]
+
+
+
+
 
 

@@ -527,3 +527,36 @@ def test_feedback_ignored_and_whitelisted_never_promote_even_with_flag(tmp_db):
     assert fb_wl["whitelisted_term"] is not None
     assert fb_wl["promoted_rule"] is None
     assert all(r["wrong_text"] != "微内核" for r in repo.list_confusion_rules(tag_id="global"))
+
+
+def test_miner_extracts_gbz_ws_aq_standard_codes():
+    texts = [
+        (
+            "现状评价依据 GBZ 331-2024、GBZ/T 196-2025、WS/T 754-2020、"
+            "AQ 3013-2008、HJ 2.2-2018、JJG 188-2017、HAF 003 及 ISO/IEC 27001 开展。"
+        ),
+        (
+            "复核阶段再次核对 GBZ 331-2024、GBZ/T 196-2025、WS/T 754-2020、"
+            "AQ 3013-2008、HJ 2.2-2018、JJG 188-2017、HAF 003 与 ISO/IEC 27001 条款。"
+        ),
+    ]
+    terms, _ = extract_terms_and_collocations(texts, min_freq=2)
+    term_map = {t.term: t for t in terms}
+
+    expected = {
+        "GBZ 331-2024",
+        "GBZ/T 196-2025",
+        "WS/T 754-2020",
+        "AQ 3013-2008",
+        "HJ 2.2-2018",
+        "JJG 188-2017",
+        "HAF 003",
+        "ISO/IEC 27001",
+    }
+    missing = expected - set(term_map)
+    assert not missing, f"Missing expected standard codes: {missing}"
+    for code in expected:
+        assert term_map[code].frequency == 2
+        assert term_map[code].pinyin_full == ""
+        assert term_map[code].pinyin_initials == ""
+

@@ -8,6 +8,8 @@ from fastapi import Request, UploadFile
 from app.config import RuntimeConfig
 from app.corpus.repository import CorpusRepository, ProfileRepository
 from app.db.database import Database
+from app.documents.libreoffice_converter import LibreOfficeConverter
+from app.engine.csc_checker import CscChecker
 from app.services.review_orchestrator import ReviewOrchestrator
 from app.services.session_service import SessionService, UploadTooLargeError
 
@@ -89,12 +91,24 @@ def get_profile_repo(request: Request) -> ProfileRepository:
     return repo
 
 
+def get_libreoffice_converter(request: Request) -> LibreOfficeConverter:
+    converter: LibreOfficeConverter = request.app.state.libreoffice_converter
+    return converter
+
+
+def get_csc_checker(request: Request) -> CscChecker:
+    checker: CscChecker = request.app.state.csc_checker
+    return checker
+
+
 __all__ = [
     "build_content_disposition",
     "format_error_detail",
     "get_config",
     "get_corpus_repo",
+    "get_csc_checker",
     "get_db",
+    "get_libreoffice_converter",
     "get_profile_repo",
     "get_review_orchestrator",
     "get_session_service",

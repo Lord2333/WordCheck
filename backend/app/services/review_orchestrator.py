@@ -4,13 +4,17 @@ import asyncio
 import contextlib
 import json
 import sqlite3
+import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from typing import Any, Literal
+from uuid import uuid4
 
 from app.config import RuntimeConfig
 from app.corpus.repository import CorpusRepository, ProfileRepository
 from app.db.crypto import SecretBox
 from app.db.database import Database
+from app.engine.csc_checker import CscChecker
 from app.engine.desensitizer import Desensitizer, DesensitizeSession
 from app.engine.hard_rules import HardRulesChecker
 from app.engine.lexicon_checker import LexiconChecker
@@ -18,10 +22,17 @@ from app.engine.llm_reviewer import (
     LlmEndpointConfig,
     LlmReviewer,
     OfflineModeViolationError,
+    extract_top_doc_terms,
     validate_llm_egress,
 )
 from app.engine.merger import merge_issues
-from app.models.schemas import DocumentBlock, DraftIssue, ReviewIssue
+from app.models.schemas import (
+    DocumentBlock,
+    DraftIssue,
+    ReviewIssue,
+    ReviewStartResponse,
+    ReviewStatusResponse,
+)
 from app.services.session_service import (
     _draft_to_review_issue,
     _load_block_issues,
@@ -31,10 +42,140 @@ from app.services.session_service import (
 
 ReviewMode = Literal["offline", "hybrid"]
 _SUMMARY_CHUNK_INDEX = -1
+_JOB_TTL_SECONDS = 30 * 60
+_MAX_FINISHED_JOBS = 200
 
 
 class EndpointNotFoundError(LookupError):
     """Raised when a requested or default LLM endpoint cannot be found."""
+
+
+@dataclass
+class ReviewJobState:
+    """In-memory state buffer for a background JSON-polled review job."""
+
+    job_id: str
+    session_id: str
+    status: str = "reviewing"
+    stage: str = "init"
+    percent: int = 0
+    completed: int = 0
+    total: int = 0
+    message: str = ""
+    streamed_issue_count: int = 0
+    total_issues: int = 0
+    failed_chunks: list[dict[str, Any]] = field(default_factory=list)
+    cancelled: bool = False
+    error_detail: str | None = None
+    done: bool = False
+    events: list[dict[str, Any]] = field(default_factory=list)
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float | None = None
+    cancel_event: asyncio.Event | None = None
+    task: asyncio.Task[None] | None = None
+
+
+def _format_exception_detail(exc: Exception) -> str:
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc) or exc.__class__.__name__
+
+
+def _compact_event_for_polling(event: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Strip heavy raw issue lists from buffered polling events, keeping issue_count."""
+    if event.get("type") == "issues":
+        raw_issues = event.get("issues")
+        issue_count = (
+            len(raw_issues)
+            if isinstance(raw_issues, list)
+            else int(event.get("issue_count", 0))
+        )
+        compact = {k: v for k, v in event.items() if k != "issues"}
+        compact["issue_count"] = issue_count
+        return compact, issue_count
+    return dict(event), 0
+
+
+def _apply_event_to_job(job: ReviewJobState, event: dict[str, Any]) -> None:
+    """Apply a single stream event to ReviewJobState and append compact event."""
+    compact, issue_count = _compact_event_for_polling(event)
+    ev_type = str(compact.get("type") or "")
+
+    if ev_type == "progress":
+        if compact.get("stage") is not None:
+            job.stage = str(compact["stage"])
+        if compact.get("percent") is not None:
+            job.percent = int(compact["percent"])
+        if compact.get("completed") is not None:
+            job.completed = int(compact["completed"])
+        if compact.get("total") is not None:
+            job.total = int(compact["total"])
+        if compact.get("message") is not None:
+            job.message = str(compact["message"])
+    elif ev_type == "issues":
+        if compact.get("stage") is not None:
+            job.stage = str(compact["stage"])
+        job.streamed_issue_count += issue_count
+    elif ev_type == "chunk_error":
+        if compact.get("stage") is not None:
+            job.stage = str(compact["stage"])
+        entry = {
+            "chunk_index": int(compact.get("chunk_index", 0)),
+            "block_ids": list(compact.get("block_ids") or []),
+            "error": str(compact.get("error") or ""),
+        }
+        job.failed_chunks = _sort_failed_chunks(
+            [e for e in job.failed_chunks if int(e.get("chunk_index", 0)) != entry["chunk_index"]]
+            + [entry]
+        )
+    elif ev_type == "cancelled":
+        if compact.get("stage") is not None:
+            job.stage = str(compact["stage"])
+        if compact.get("percent") is not None:
+            job.percent = int(compact["percent"])
+        if compact.get("completed") is not None:
+            job.completed = int(compact["completed"])
+        if compact.get("total") is not None:
+            job.total = int(compact["total"])
+        job.cancelled = True
+        job.status = "cancelled"
+        job.message = str(compact.get("message") or "审校已取消")
+    elif ev_type == "done":
+        prev_stage = job.stage
+        job.status = str(
+            compact.get("status")
+            or ("cancelled" if compact.get("cancelled") else "reviewed")
+        )
+        job.cancelled = bool(compact.get("cancelled", job.cancelled))
+        job.total_issues = int(compact.get("total_issues", job.total_issues))
+        if isinstance(compact.get("failed_chunks"), list):
+            job.failed_chunks = list(compact["failed_chunks"])
+        if job.cancelled:
+            job.message = str(compact.get("message") or "审校已取消")
+        else:
+            job.stage = "complete"
+            job.percent = 100
+            if compact.get("message"):
+                job.message = str(compact["message"])
+            elif prev_stage != "complete" or not job.message:
+                if job.failed_chunks:
+                    job.message = (
+                        f"审校完成（{len(job.failed_chunks)} 个分块失败），"
+                        f"共 {job.total_issues} 条问题"
+                    )
+                else:
+                    job.message = f"审校完成，共 {job.total_issues} 条问题"
+        job.done = True
+        job.finished_at = time.monotonic()
+    elif ev_type == "error":
+        detail = str(compact.get("detail") or "审校任务异常中断")
+        job.status = "failed"
+        job.error_detail = detail
+        job.message = detail
+        job.done = True
+        job.finished_at = time.monotonic()
+
+    job.events.append(compact)
 
 
 def _sort_failed_chunks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -136,28 +277,355 @@ def _insert_review_issues(conn: sqlite3.Connection, issues: list[ReviewIssue]) -
 
 
 class ReviewOrchestrator:
-    """Streaming Layer 1 + Layer 2 + optional Layer 3 review orchestrator."""
+    """Streaming Layer 1 + optional Layer 1.5 CSC + Layer 2 + optional Layer 3 review orchestrator."""
 
     def __init__(
         self,
         db: Database,
         config: RuntimeConfig,
         llm_reviewer_factory: Callable[[RuntimeConfig], LlmReviewer] | None = None,
+        csc_checker: CscChecker | None = None,
     ) -> None:
         self.db = db
         self.config = config
         self._llm_reviewer_factory = llm_reviewer_factory
+        self._csc_checker = csc_checker if csc_checker is not None else CscChecker(config)
         self._corpus_repo = CorpusRepository(db)
         self._profile_repo = ProfileRepository(db)
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._jobs: dict[str, ReviewJobState] = {}
+        self._latest_job_by_session: dict[str, str] = {}
+
+    def is_superseded(self, session_id: str, cancel_event: asyncio.Event) -> bool:
+        """Return True iff another active review has replaced cancel_event for session_id."""
+        current = self._cancel_events.get(session_id)
+        if current is not None and current is not cancel_event:
+            return True
+        return any(
+            job.session_id == session_id
+            and not job.done
+            and job.cancel_event is not None
+            and job.cancel_event is not cancel_event
+            for job in self._jobs.values()
+        )
 
     def cancel_review(self, session_id: str) -> bool:
-        """Signal cooperative cancellation for an active review stream."""
+        """Signal cooperative cancellation for an active review stream or polling job."""
+        cancelled = False
         event = self._cancel_events.get(session_id)
-        if event is None:
-            return False
-        event.set()
-        return True
+        if event is not None:
+            event.set()
+            cancelled = True
+        for job in self._jobs.values():
+            if job.session_id == session_id and not job.done and job.cancel_event is not None:
+                job.cancel_event.set()
+                cancelled = True
+        return cancelled
+
+    def _remove_job(self, job_id: str) -> None:
+        job = self._jobs.pop(job_id, None)
+        if job is not None and self._latest_job_by_session.get(job.session_id) == job_id:
+            self._latest_job_by_session.pop(job.session_id, None)
+
+    def _evict_finished_jobs(self, now: float | None = None) -> None:
+        """Evict finished jobs past 30-min TTL or exceeding the 200-job retention cap."""
+        current = time.monotonic() if now is None else now
+        expired_ids = [
+            job.job_id
+            for job in self._jobs.values()
+            if job.done
+            and job.finished_at is not None
+            and (current - job.finished_at) > _JOB_TTL_SECONDS
+        ]
+        for job_id in expired_ids:
+            self._remove_job(job_id)
+
+        remaining_finished = [
+            job
+            for job in self._jobs.values()
+            if job.done and job.finished_at is not None
+        ]
+        if len(remaining_finished) > _MAX_FINISHED_JOBS:
+            remaining_finished.sort(key=lambda j: (j.finished_at or 0.0, j.created_at))
+            overflow = len(remaining_finished) - _MAX_FINISHED_JOBS
+            for job in remaining_finished[:overflow]:
+                self._remove_job(job.job_id)
+
+    async def start_review_job(
+        self,
+        session_id: str,
+        profile_id: str = "default",
+        mode: ReviewMode = "offline",
+        endpoint_id: str | None = None,
+        use_desensitize: bool = True,
+        summary_check: bool = False,
+        retry_chunk_indices: list[int] | None = None,
+    ) -> ReviewStartResponse:
+        """Start a background review job with synchronous pre-flight validation."""
+        self._evict_finished_jobs()
+        cancel_event = asyncio.Event()
+        gen = self.run_review_stream(
+            session_id=session_id,
+            profile_id=profile_id,
+            mode=mode,
+            endpoint_id=endpoint_id,
+            use_desensitize=use_desensitize,
+            summary_check=summary_check,
+            retry_chunk_indices=retry_chunk_indices,
+            cancel_event=cancel_event,
+        )
+
+        # Prime the generator synchronously so pre-flight errors (403 offline/LAN,
+        # 404 missing session/profile/endpoint, 400 invalid args) raise immediately.
+        try:
+            first_event: dict[str, Any] | None = await anext(gen)
+        except StopAsyncIteration:
+            first_event = None
+        except BaseException:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+            raise
+
+        job = ReviewJobState(
+            job_id=f"job_{uuid4().hex[:12]}",
+            session_id=session_id,
+            cancel_event=cancel_event,
+        )
+
+        if first_event is not None:
+            _apply_event_to_job(job, first_event)
+        else:
+            job.done = True
+            job.finished_at = time.monotonic()
+
+        self._jobs[job.job_id] = job
+        self._latest_job_by_session[session_id] = job.job_id
+
+        if job.done:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
+            self._evict_finished_jobs()
+        else:
+            job.task = asyncio.create_task(
+                self._drain_review_job(job, gen),
+                name=f"wordcheck-review-{job.job_id}",
+            )
+
+        return ReviewStartResponse(
+            job_id=job.job_id,
+            session_id=job.session_id,
+            status=job.status,
+            stage=job.stage,
+            percent=job.percent,
+            message=job.message,
+            next_cursor=len(job.events),
+            done=job.done,
+            events=[dict(ev) for ev in job.events],
+        )
+
+    async def _drain_review_job(
+        self,
+        job: ReviewJobState,
+        gen: AsyncIterator[dict[str, Any]],
+    ) -> None:
+        try:
+            async for event in gen:
+                _apply_event_to_job(job, event)
+            if not job.done:
+                job.done = True
+                job.finished_at = time.monotonic()
+        except asyncio.CancelledError:
+            if job.cancel_event is not None:
+                job.cancel_event.set()
+            if not job.done:
+                _apply_event_to_job(
+                    job,
+                    {
+                        "type": "done",
+                        "session_id": job.session_id,
+                        "status": "cancelled",
+                        "cancelled": True,
+                        "total_issues": job.total_issues,
+                        "failed_chunks": [dict(e) for e in job.failed_chunks],
+                    },
+                )
+            raise
+        except Exception as exc:  # noqa: BLE001
+            detail = _format_exception_detail(exc)
+            if not job.done:
+                _apply_event_to_job(
+                    job,
+                    {
+                        "type": "error",
+                        "detail": detail,
+                    },
+                )
+        finally:
+            try:
+                aclose = getattr(gen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+            finally:
+                if not job.done:
+                    job.done = True
+                    job.finished_at = time.monotonic()
+                self._evict_finished_jobs()
+
+    def get_review_job_status(
+        self,
+        session_id: str,
+        job_id: str | None = None,
+        after: int = 0,
+    ) -> ReviewStatusResponse:
+        """Return incremental polling snapshot for a live job or SQLite terminal fallback."""
+        self._evict_finished_jobs()
+        cursor = max(0, int(after))
+
+        job: ReviewJobState | None = None
+        if job_id is not None and job_id.strip():
+            candidate = self._jobs.get(job_id.strip())
+            if candidate is not None and candidate.session_id == session_id:
+                job = candidate
+        else:
+            latest_id = self._latest_job_by_session.get(session_id)
+            if latest_id is not None:
+                candidate = self._jobs.get(latest_id)
+                if candidate is not None and candidate.session_id == session_id:
+                    job = candidate
+                else:
+                    self._latest_job_by_session.pop(session_id, None)
+
+        if job is not None:
+            return ReviewStatusResponse(
+                job_id=job.job_id,
+                session_id=job.session_id,
+                status=job.status,
+                stage=job.stage,
+                percent=job.percent,
+                completed=job.completed,
+                total=job.total,
+                message=job.message,
+                streamed_issue_count=job.streamed_issue_count,
+                total_issues=job.total_issues,
+                failed_chunks=[dict(entry) for entry in job.failed_chunks],
+                cancelled=job.cancelled,
+                error_detail=job.error_detail,
+                done=job.done,
+                next_cursor=len(job.events),
+                events=[dict(ev) for ev in job.events[cursor:]],
+            )
+
+        # Fallback to SQLite snapshot when job was evicted or backend restarted.
+        with self.db.connect() as conn:
+            session_row = _load_session_row(conn, session_id)
+            total_issues = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM review_issues WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()[0]
+            )
+
+        raw_failed = json.loads(session_row["failed_chunks_json"] or "[]")
+        failed_chunks = _sort_failed_chunks(
+            [item for item in raw_failed if isinstance(item, dict)]
+            if isinstance(raw_failed, list)
+            else []
+        )
+        db_status = str(session_row["status"] or "uploaded")
+        has_live_stream = session_id in self._cancel_events
+
+        error_detail: str | None = None
+        if db_status == "reviewing":
+            if has_live_stream:
+                resolved_status = "reviewing"
+                stage = "reviewing"
+                percent = 0
+                message = "审校进行中..."
+                cancelled = False
+                done = False
+            else:
+                resolved_status = "failed"
+                stage = "error"
+                percent = 0
+                error_detail = "后台审校任务已中断（服务可能已重启），请重新发起审校。"
+                message = error_detail
+                cancelled = False
+                done = True
+        elif db_status == "reviewed":
+            resolved_status = "reviewed"
+            stage = "complete"
+            percent = 100
+            message = f"审校完成，共 {total_issues} 条问题"
+            cancelled = False
+            done = True
+        elif db_status == "partial_failed":
+            resolved_status = "partial_failed"
+            stage = "complete"
+            percent = 100
+            message = (
+                f"审校完成（{len(failed_chunks)} 个分块失败），共 {total_issues} 条问题"
+            )
+            cancelled = False
+            done = True
+        elif db_status == "cancelled":
+            resolved_status = "cancelled"
+            stage = "cancelled"
+            percent = 0
+            message = "审校已取消"
+            cancelled = True
+            done = True
+        elif db_status == "failed":
+            resolved_status = "failed"
+            stage = "error"
+            percent = 0
+            error_detail = "审校任务失败"
+            message = error_detail
+            cancelled = False
+            done = True
+        else:
+            resolved_status = db_status
+            stage = "idle"
+            percent = 0
+            message = ""
+            cancelled = False
+            done = True
+
+        return ReviewStatusResponse(
+            job_id=(job_id or "").strip(),
+            session_id=session_id,
+            status=resolved_status,
+            stage=stage,
+            percent=percent,
+            completed=0,
+            total=0,
+            message=message,
+            streamed_issue_count=total_issues,
+            total_issues=total_issues,
+            failed_chunks=failed_chunks,
+            cancelled=cancelled,
+            error_detail=error_detail,
+            done=done,
+            next_cursor=cursor,
+            events=[],
+        )
+
+    async def shutdown(self) -> None:
+        """Cooperatively cancel and await all running background review jobs."""
+        for event in list(self._cancel_events.values()):
+            event.set()
+
+        active_tasks: list[asyncio.Task[None]] = []
+        for job in list(self._jobs.values()):
+            if job.cancel_event is not None:
+                job.cancel_event.set()
+            if job.task is not None and not job.task.done():
+                job.task.cancel()
+                active_tasks.append(job.task)
+
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
 
     def preview_desensitization(self, session_id: str) -> dict[str, Any]:
         """Preview active desensitization rules across all blocks of a session."""
@@ -469,6 +937,7 @@ class ReviewOrchestrator:
         use_desensitize: bool = True,
         summary_check: bool = False,
         retry_chunk_indices: list[int] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Run streaming L1+L2(+optional L3) review or targeted failed-chunk retry."""
         if mode not in ("offline", "hybrid"):
@@ -522,9 +991,9 @@ class ReviewOrchestrator:
             }
             return
 
-        cancel_event = asyncio.Event()
+        cancel_event = cancel_event or asyncio.Event()
         previous_event = self._cancel_events.get(session_id)
-        if previous_event is not None:
+        if previous_event is not None and previous_event is not cancel_event:
             previous_event.set()
 
         status_set_reviewing = False
@@ -564,6 +1033,9 @@ class ReviewOrchestrator:
                     if tag_ids
                     else []
                 )
+                doc_terms = await asyncio.to_thread(
+                    extract_top_doc_terms, blocks, 30, 2, des_session
+                )
                 reviewer = self._create_llm_reviewer()
 
                 yield {
@@ -591,6 +1063,7 @@ class ReviewOrchestrator:
                         summary_check=effective_summary,
                         target_chunk_indices=retry_list,
                         cancel_event=cancel_event,
+                        doc_terms=doc_terms,
                     )
                 ) as llm_stream:
                     try:
@@ -689,7 +1162,7 @@ class ReviewOrchestrator:
                 return
 
             # ------------------------------------------------------------------
-            # Path B: Full Review (L1 + L2 + optional L3)
+            # Path B: Full Review (L1 + optional L1.5 CSC + L2 + optional L3)
             # ------------------------------------------------------------------
             yield {
                 "type": "progress",
@@ -701,6 +1174,7 @@ class ReviewOrchestrator:
             }
 
             l1_drafts: list[DraftIssue] = []
+            csc_drafts: list[DraftIssue] = []
             l2_drafts: list[DraftIssue] = []
             l3_drafts: list[DraftIssue] = []
             failed_chunks: list[dict[str, Any]] = []
@@ -732,6 +1206,127 @@ class ReviewOrchestrator:
                             "issues": [d.model_dump() for d in l1_drafts],
                         }
 
+            # Load active lexicon terms once for Layer 1.5 CSC shielding and Layer 2 HardRules
+            active_terms: list[dict[str, Any]] = []
+            if not cancelled and tag_ids:
+                active_terms = self._corpus_repo.list_terms(
+                    tag_ids=tag_ids, active_only=True
+                )
+
+            # Layer 1.5: Optional local offline ONNX MacBERT4CSC homophone checker
+            pre_l2_pct = 20 if mode == "hybrid" else 50
+            if (
+                not cancelled
+                and self._csc_checker is not None
+                and self._csc_checker.is_ready()
+            ):
+                csc_start_pct = pre_l2_pct
+                csc_end_pct = 30 if mode == "hybrid" else 70
+                last_csc_pct = csc_start_pct
+
+                if cancel_event.is_set():
+                    cancelled = True
+                    yield {
+                        "type": "cancelled",
+                        "stage": "csc",
+                        "percent": csc_start_pct,
+                    }
+                else:
+                    whitelist_terms = {
+                        t["term"]
+                        for t in active_terms
+                        if t.get("term") and t.get("term_type") == "whitelist"
+                    }
+                    protected_terms = {
+                        t["term"]
+                        for t in active_terms
+                        if t.get("term")
+                        and t.get("term_type") in ("auto_mined", "manual_standard")
+                    }
+
+                    yield {
+                        "type": "progress",
+                        "stage": "csc",
+                        "completed": 0,
+                        "total": len(blocks),
+                        "percent": csc_start_pct,
+                        "message": "正在运行本地离线谐音模型 (MacBERT4CSC)...",
+                    }
+
+                    loop = asyncio.get_running_loop()
+                    progress_queue: asyncio.Queue[tuple[int, int] | None] = asyncio.Queue()
+
+                    def _enqueue_progress(item: tuple[int, int] | None) -> None:
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(progress_queue.put_nowait, item)
+
+                    def _on_csc_progress(completed: int, total: int) -> None:
+                        _enqueue_progress((completed, total))
+
+                    def _run_csc_sync() -> list[DraftIssue]:
+                        try:
+                            return self._csc_checker.check(
+                                blocks,
+                                whitelist_terms=whitelist_terms,
+                                protected_terms=protected_terms,
+                                cancel_event=cancel_event,
+                                on_progress=_on_csc_progress,
+                            )
+                        finally:
+                            _enqueue_progress(None)
+
+                    csc_task = asyncio.create_task(asyncio.to_thread(_run_csc_sync))
+                    try:
+                        while True:
+                            item = await progress_queue.get()
+                            if item is None:
+                                break
+                            comp, tot = item
+                            ratio = (comp / tot) if tot > 0 else 1.0
+                            last_csc_pct = min(
+                                csc_end_pct,
+                                csc_start_pct
+                                + int(round((csc_end_pct - csc_start_pct) * ratio)),
+                            )
+                            yield {
+                                "type": "progress",
+                                "stage": "csc",
+                                "completed": comp,
+                                "total": tot,
+                                "percent": last_csc_pct,
+                                "message": f"本地离线谐音模型推理中 ({comp}/{tot})...",
+                            }
+                        csc_drafts = await csc_task
+                    except (asyncio.CancelledError, GeneratorExit):
+                        cancel_event.set()
+                        if not csc_task.done():
+                            csc_task.add_done_callback(
+                                lambda t: t.exception() if not t.cancelled() else None
+                            )
+                        raise
+
+                    if cancel_event.is_set():
+                        cancelled = True
+                        yield {
+                            "type": "cancelled",
+                            "stage": "csc",
+                            "percent": last_csc_pct,
+                        }
+                    else:
+                        pre_l2_pct = csc_end_pct
+                        yield {
+                            "type": "progress",
+                            "stage": "csc",
+                            "percent": csc_end_pct,
+                            "message": f"离线谐音模型检出 {len(csc_drafts)} 条候选问题",
+                        }
+                        if csc_drafts:
+                            yield {
+                                "type": "issues",
+                                "stage": "csc",
+                                "issues": [d.model_dump() for d in csc_drafts],
+                            }
+
             # Layer 2: Offline hard rules & structural consistency
             if not cancelled:
                 if cancel_event.is_set():
@@ -739,15 +1334,10 @@ class ReviewOrchestrator:
                     yield {
                         "type": "cancelled",
                         "stage": "hard_rules",
-                        "percent": 20 if mode == "hybrid" else 50,
+                        "percent": pre_l2_pct,
                     }
                 else:
-                    canonical_terms: set[str] = set()
-                    if tag_ids:
-                        active_terms = self._corpus_repo.list_terms(
-                            tag_ids=tag_ids, active_only=True
-                        )
-                        canonical_terms = {t["term"] for t in active_terms if t.get("term")}
+                    canonical_terms = {t["term"] for t in active_terms if t.get("term")}
                     l2_drafts = await asyncio.to_thread(
                         HardRulesChecker().check,
                         blocks,
@@ -759,7 +1349,7 @@ class ReviewOrchestrator:
                         yield {
                             "type": "cancelled",
                             "stage": "hard_rules",
-                            "percent": 20 if mode == "hybrid" else 50,
+                            "percent": pre_l2_pct,
                         }
                     else:
                         l2_pct = 40 if mode == "hybrid" else 90
@@ -789,6 +1379,9 @@ class ReviewOrchestrator:
                     if tag_ids
                     else []
                 )
+                doc_terms = await asyncio.to_thread(
+                    extract_top_doc_terms, blocks, 30, 2, des_session_full
+                )
                 reviewer = self._create_llm_reviewer()
 
                 async with contextlib.aclosing(
@@ -802,6 +1395,7 @@ class ReviewOrchestrator:
                         summary_check=summary_check,
                         target_chunk_indices=None,
                         cancel_event=cancel_event,
+                        doc_terms=doc_terms,
                     )
                 ) as llm_stream:
                     try:
@@ -855,7 +1449,7 @@ class ReviewOrchestrator:
                         cancel_event.set()
                         raise
 
-            merged_drafts = merge_issues(l1_drafts + l2_drafts + l3_drafts)
+            merged_drafts = merge_issues(l1_drafts + csc_drafts + l2_drafts + l3_drafts)
             sorted_failed = _sort_failed_chunks(failed_chunks)
             is_owner = self._cancel_events.get(session_id) is cancel_event
             if is_owner:

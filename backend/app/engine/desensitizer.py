@@ -16,6 +16,129 @@ def _sanitize_category(category: str) -> str:
     return cleaned or "SENSITIVE"
 
 
+_IPV4_OCTETS_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+_PROTOCOL_PREFIX_RE = re.compile(
+    r"(?:https?|ssh|tcp|udp|ftp|sftp|ws|wss|rtsp|socks5?)://$",
+    re.IGNORECASE,
+)
+_PORT_SUFFIX_RE = re.compile(r"^:(\d{1,5})(?![0-9.])")
+_CIDR_SUFFIX_RE = re.compile(r"^/(3[0-2]|[12]?\d)(?![0-9.])")
+_EXPLICIT_IP_LABEL_RE = re.compile(r"(?<![A-Za-z])(?:ipv4|ip)(?![A-Za-z])", re.IGNORECASE)
+_NETWORK_CONTEXT_RE = re.compile(
+    r"(?:地址|主机|服务器|网关|网段|节点|代理|内网|公网|外网|局域网|子网|端口|防火墙|路由器)"
+    r"|(?<![A-Za-z])(?:ipv4|ip|host|server|gateway|dns|vpn|proxy|subnet|cidr|ssh|tcp|udp)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK_RE = re.compile(r"[\r\n。！？；;!?,，]")
+_SECTION_OR_VERSION_PREFIX_RE = re.compile(
+    r"(?:(?:第|章节?|条款?|款|项|节|详见|参见|见|按照|按|依据|依|参照|版本号?|目录|(?<!视)(?<!意)图|(?<!列)(?<!代)(?<!发)表|附录)\s*[:：]?\s*$"
+    r"|(?<![A-Za-z])(?:ver\.?|version|v)\s*[:：=]?\s*$)",
+    re.IGNORECASE,
+)
+_LINE_START_CHINESE_AFTER_RE = re.compile(r"^[ \t\u3000]*[\u4e00-\u9fff]")
+
+
+def _clip_before_context(text: str, start: int, window: int = 12) -> str:
+    raw = text[max(0, start - window) : start]
+    last_break = -1
+    for match in _CLAUSE_BREAK_RE.finditer(raw):
+        last_break = match.end()
+    return raw[last_break:] if last_break >= 0 else raw
+
+
+def _clip_after_context(text: str, end: int, window: int = 12) -> str:
+    raw = text[end : min(len(text), end + window)]
+    match = _CLAUSE_BREAK_RE.search(raw)
+    return raw[: match.start()] if match is not None else raw
+
+
+def _is_likely_section_or_version_number(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    block: DocumentBlock | None = None,
+) -> bool:
+    """Return True when a regex-matched IPv4 candidate looks like a section/clause/version number.
+
+    Only evaluates valid 4-octet dotted IPv4 literals. High-confidence IPv4 ranges,
+    octets >= 100, URL/port/CIDR syntax, and explicit networking context always return
+    ``False`` so real IPv4 addresses are masked reliably.
+    """
+    matched = text[start:end]
+    oct_match = _IPV4_OCTETS_RE.match(matched)
+    if oct_match is None:
+        return False
+
+    parts = oct_match.groups()
+    o1, o2, o3, o4 = (int(p) for p in parts)
+    if o1 > 255 or o2 > 255 or o3 > 255 or o4 > 255:
+        return False
+
+    # 1. Strong allow: high-confidence network ranges, octets >= 100, protocol/port/CIDR.
+    if (
+        (o1 == 192 and o2 == 168)
+        or (o1 == 172 and 16 <= o2 <= 31)
+        or o1 == 127
+        or (o1 == 169 and o2 == 254)
+        or (o1 == 0 and o2 == 0 and o3 == 0 and o4 == 0)
+        or o1 == 255
+        or max(o1, o2, o3, o4) >= 100
+    ):
+        return False
+
+    before_text = text[:start]
+    after_text = text[end:]
+
+    if _PROTOCOL_PREFIX_RE.search(before_text):
+        return False
+
+    port_match = _PORT_SUFFIX_RE.match(after_text)
+    if port_match is not None and 1 <= int(port_match.group(1)) <= 65535:
+        return False
+
+    if _CIDR_SUFFIX_RE.match(after_text) is not None:
+        return False
+
+    before_ctx = _clip_before_context(text, start, window=12)
+    after_ctx = _clip_after_context(text, end, window=12)
+
+    line_start = text.rfind("\n", 0, start) + 1
+    at_line_start = text[line_start:start].strip() == ""
+    is_heading_or_toc = block is not None and (
+        block.block_type == "heading" or bool((block.source_meta or {}).get("is_toc"))
+    )
+    has_section_prefix = _SECTION_OR_VERSION_PREFIX_RE.search(before_ctx) is not None
+
+    if _NETWORK_CONTEXT_RE.search(before_ctx):
+        return False
+    if _EXPLICIT_IP_LABEL_RE.search(after_ctx):
+        return False
+    if (
+        not (is_heading_or_toc and at_line_start)
+        and not has_section_prefix
+        and _NETWORK_CONTEXT_RE.search(after_ctx)
+    ):
+        return False
+
+    # 2. Strong block: heading/TOC structure, line-start Chinese heading, section/version prefix,
+    #    or typical small 4-level section/version octets without leading zeros.
+    if is_heading_or_toc:
+        return True
+
+    if at_line_start and _LINE_START_CHINESE_AFTER_RE.match(after_text) is not None:
+        return True
+
+    if has_section_prefix:
+        return True
+
+    has_leading_zero = any(len(p) > 1 and p.startswith("0") for p in parts)
+    if not has_leading_zero and o1 <= 29 and o2 <= 29 and o3 <= 29 and o4 <= 50:
+        return True
+
+    return False
+
+
 @dataclass
 class DesensitizeRule:
     """Single reversible desensitization rule (exact term or regular expression)."""
@@ -162,7 +285,12 @@ class DesensitizeSession:
         self._placeholder_categories[candidate] = category
         return candidate
 
-    def _collect_claims(self, text: str) -> list[tuple[int, int, str]]:
+    def _collect_claims(
+        self,
+        text: str,
+        *,
+        block: DocumentBlock | None = None,
+    ) -> list[tuple[int, int, str]]:
         claimed = _ClaimedSpans()
         text_len = len(text)
 
@@ -186,21 +314,31 @@ class DesensitizeSession:
         #    or greedy regexes cannot bridge across claimed spans and skip sensitive gaps,
         #    while keeping generated [[CATEGORY_NN]] placeholders invisible to later rules.
         for rule in self._regex_rules:
+            is_ip_rule = rule.category.upper() == "IP"
             for gap_start, gap_end in claimed.unclaimed_gaps(text_len):
                 for match in rule.regex.finditer(text, gap_start, gap_end):
                     start, end = match.span()
                     if start == end:
                         continue
+                    if is_ip_rule and _is_likely_section_or_version_number(
+                        text, start, end, block=block
+                    ):
+                        continue
                     claimed.try_claim(start, end, rule.category)
 
         return claimed.spans()
 
-    def _mask_text_with_hits(self, text: str) -> tuple[str, int, list[str]]:
+    def _mask_text_with_hits(
+        self,
+        text: str,
+        *,
+        block: DocumentBlock | None = None,
+    ) -> tuple[str, int, list[str]]:
         if not text or (not self._exact_rules and not self._regex_rules):
             return text, 0, []
 
         self._reserve_literal_placeholders(text)
-        spans = self._collect_claims(text)
+        spans = self._collect_claims(text, block=block)
         if not spans:
             return text, 0, []
 
@@ -225,6 +363,11 @@ class DesensitizeSession:
         masked, _hits, _used = self._mask_text_with_hits(text)
         return masked
 
+    def mask_block(self, block: DocumentBlock) -> str:
+        """Mask sensitive terms/patterns in ``block.text`` with block-level structural context."""
+        masked, _hits, _used = self._mask_text_with_hits(block.text, block=block)
+        return masked
+
     def restore_text(self, text: str) -> str:
         """Restore all session placeholders in ``text`` in a single non-cascading pass."""
         if not text or not self._placeholder_to_original:
@@ -247,7 +390,7 @@ class DesensitizeSession:
         seen_set: set[str] = set()
 
         for block in blocks:
-            masked, hits, used = self._mask_text_with_hits(block.text)
+            masked, hits, used = self._mask_text_with_hits(block.text, block=block)
             total_hits += hits
             for ph in used:
                 if ph not in seen_set:

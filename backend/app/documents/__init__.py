@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from app.documents.docx_parser import parse_docx
+from app.documents.docx_preview_prep import build_preview_docx
 from app.documents.docx_writer import (
     ProtectedSpanEditError,
     export_commented_edited_docx,
     export_commented_original_docx,
     export_modified_docx,
+)
+from app.documents.libreoffice_converter import (
+    LibreOfficeConversionError,
+    LibreOfficeConverter,
+    LibreOfficeUnavailableError,
 )
 from app.documents.numbering import NumberingResolver
 from app.documents.summary_exporter import (
@@ -22,9 +28,13 @@ from app.documents.text_pdf_parser import (
 )
 
 __all__ = [
+    "LibreOfficeConversionError",
+    "LibreOfficeConverter",
+    "LibreOfficeUnavailableError",
     "NumberingResolver",
     "ProtectedSpanEditError",
     "UnsupportedFormatError",
+    "build_preview_docx",
     "export_commented_edited_docx",
     "export_commented_original_docx",
     "export_modified_docx",

@@ -598,3 +598,807 @@ def test_exports_domain_lexicon_tiebreak_right_collocation_and_readonly_blocks(t
     assert all(i.original_text != "部暑" for i in issues)
 
 
+# ---------------------------------------------------------------------------
+# Task 8: In-doc self-consistency, context-gated real-word homophones & 300+ builtin
+# ---------------------------------------------------------------------------
+
+
+def test_indoc_cold_start_real_word_homophone_with_heading_and_para_echo_dual_evidence(tmp_db):
+    """Review Focus #5 Scenario 1: empty DB cold-start catches 屠夫 -> 涂敷 with dual evidence."""
+    from app.engine.merger import merge_issues
+    from app.models.schemas import DraftIssue
+
+    blocks = [
+        make_block(
+            "h1",
+            "（2）电极涂敷及喷砂",
+            block_type="heading",
+            heading_level=3,
+            order_index=0,
+        ),
+        make_block(
+            "b1",
+            "电极屠夫工艺目的是将中子灵敏物质（如10B或235U）均匀涂敷在探测器电极上，涂敷工艺直接决定探测器的灵敏度与长期稳定性。",
+            block_type="paragraph",
+            order_index=1,
+        ),
+    ]
+
+    issues = LexiconChecker(tmp_db).check(blocks, "default")
+    blocks_by_id = {b.block_id: b.text for b in blocks}
+    _assert_valid_issues(blocks_by_id, issues)
+
+    merged = merge_issues(issues)
+    assert len(merged) == 1
+    hit = merged[0]
+    assert hit.block_id == "b1"
+    assert hit.source == "lexicon"
+    assert hit.rule_code == "lexicon_real_word_homophone"
+    assert hit.original_text == "屠夫"
+    assert hit.suggested_text == "涂敷"
+    assert hit.confidence == pytest.approx(0.90)
+
+    # Merger must also cleanly deduplicate overlapping 4-char vs 2-char equivalent edits across layers
+    wide_issue = DraftIssue(
+        block_id="b1",
+        start_offset=0,
+        end_offset=4,
+        original_text="电极屠夫",
+        suggested_text="电极涂敷",
+        category="typo",
+        severity="error",
+        source="llm",
+        reason="AI检出",
+        confidence=0.82,
+        rule_code="llm_review",
+    )
+    cross_merged = merge_issues([wide_issue, hit])
+    assert len(cross_merged) == 1
+    assert cross_merged[0].source == "hybrid"
+    assert cross_merged[0].original_text == "屠夫"
+    assert cross_merged[0].suggested_text == "涂敷"
+    assert (cross_merged[0].start_offset, cross_merged[0].end_offset) == (2, 4)
+
+
+def test_indoc_isolated_real_word_homophone_with_collocation_only_single_evidence(tmp_db):
+    """Review Focus #5 Scenario 2: isolated 电极屠夫工艺 caught via in-doc collocations alone."""
+    blocks = [
+        make_block(
+            "b1",
+            "本设备采用成熟的电极涂敷方案，并在试制阶段反复优化了电极涂敷参数。",
+            order_index=0,
+        ),
+        make_block(
+            "b2",
+            "涂敷工艺是探测器制造的核心工序，涂敷工艺稳定性直接决定成品良率。",
+            order_index=1,
+        ),
+        make_block(
+            "b3",
+            "其余章节说明外壳机械装配与包装运输规范。",
+            order_index=2,
+        ),
+        make_block(
+            "b4",
+            "现场试制阶段发现电极屠夫工艺存在局部厚度偏差。",
+            order_index=3,
+        ),
+    ]
+
+    issues = LexiconChecker(tmp_db).check(blocks, "default")
+    blocks_by_id = {b.block_id: b.text for b in blocks}
+    _assert_valid_issues(blocks_by_id, issues)
+
+    assert len(issues) == 1
+    hit = issues[0]
+    assert hit.block_id == "b4"
+    assert hit.source == "lexicon"
+    assert hit.rule_code == "lexicon_real_word_homophone"
+    assert hit.original_text == "屠夫"
+    assert hit.suggested_text == "涂敷"
+    assert hit.confidence == pytest.approx(0.86)
+
+
+def test_real_word_homophone_false_positive_storm_whitelist_protected_and_toc_guards(tmp_db):
+    """Review Focus #5 Scenario 3: zero false positives on high-freq/isolated words + strict shields."""
+    repo = CorpusRepository(tmp_db)
+    repo.upsert_term(term="公式", term_type="manual_standard", frequency=20, tag_id="global")
+    repo.upsert_term(term="目潜", term_type="manual_standard", frequency=20, tag_id="global")
+    repo.upsert_term(term="涂敷", term_type="manual_standard", frequency=20, tag_id="global")
+
+    checker = LexiconChecker(tmp_db)
+
+    # 3a. 公司 appears 5 times, DB has 公式 -> zero false positives
+    company_blocks = [
+        make_block(f"c{i}", f"第{i}节说明公司运营状况及质量管理体系。", order_index=i)
+        for i in range(5)
+    ]
+    assert checker.check(company_blocks, "default") == []
+
+    # 3b. Isolated 目前 (stopword, no collocation, no echo) & isolated 屠夫 (no collocation, no echo) -> zero FP
+    isolated_blocks = [
+        make_block("iso1", "目前设备整体运行稳定。", order_index=0),
+        make_block("iso2", "案例故事中提及一名屠夫。", order_index=1),
+    ]
+    assert checker.check(isolated_blocks, "default") == []
+
+    # 3c. Legitimate semantic homophone pair (检测 vs 监测) co-occurring in same paragraph -> zero FP
+    semantic_pair_blocks = [
+        make_block(
+            "sem1",
+            "探测器用于环境辐射监测，出厂前须经过严格的灵敏度检测。监测数据实时上传。",
+            order_index=0,
+        )
+    ]
+    assert checker.check(semantic_pair_blocks, "default") == []
+
+    # 3d. Protected span covering 屠夫 must suppress flagging
+    prot_text = "电极屠夫工艺目的是将中子灵敏物质均匀涂敷在电极上，涂敷工艺要求严格。"
+    prot_start = prot_text.index("屠夫")
+    prot_blocks = [
+        make_block("ph1", "（2）电极涂敷及喷砂", block_type="heading", heading_level=3, order_index=0),
+        make_block(
+            "pb1",
+            prot_text,
+            protected_spans=[ProtectedSpan(start=prot_start, end=prot_start + 2, kind="field")],
+            order_index=1,
+        ),
+    ]
+    assert checker.check(prot_blocks, "default") == []
+
+    # 3e. TOC block must be skipped for homophone flagging & must not pollute doc n-grams;
+    #     pure-image empty blocks must be skipped cleanly
+    toc_blocks = [
+        make_block(
+            "toc1",
+            "（2）电极涂敷及喷砂............12",
+            source_meta={"is_toc": True, "style_id": "TOC2"},
+            order_index=0,
+        ),
+        make_block(
+            "toc2",
+            "电极屠夫工艺说明............15",
+            source_meta={"is_toc": True, "style_id": "TOC2"},
+            order_index=1,
+        ),
+        make_block(
+            "img1",
+            "",
+            editable=False,
+            source_meta={"images": [{"media_name": "image1.png", "content_type": "image/png"}]},
+            order_index=2,
+        ),
+        # Body mentions 喷砂 only once (the other mention was in TOC) -> must not treat TOC as freq=2
+        make_block("body1", "现场采用普通工艺处理表面。", order_index=3),
+    ]
+    assert checker.check(toc_blocks, "default") == []
+
+    # 3f. Adding 屠夫 to whitelist MUST strictly suppress Scenario 1 & Scenario 2
+    repo.upsert_term(term="屠夫", term_type="whitelist", frequency=1, tag_id="global")
+    whitelisted_blocks = [
+        make_block("wh1", "（2）电极涂敷及喷砂", block_type="heading", heading_level=3, order_index=0),
+        make_block(
+            "wb1",
+            "电极屠夫工艺目的是将中子灵敏物质均匀涂敷在探测器电极上，涂敷工艺直接决定探测器性能。",
+            order_index=1,
+        ),
+    ]
+    assert checker.check(whitelisted_blocks, "default") == []
+
+
+def test_exported_indoc_and_fuzzy_helpers_for_downstream_csc():
+    """Verify reusable helpers exported for Task 9 csc_checker.py."""
+    import app.engine as engine_pkg
+    from app.engine.lexicon_checker import (
+        extract_indoc_high_freq_terms,
+        normalize_fuzzy_pinyin,
+        normalize_fuzzy_syllable,
+    )
+
+    assert engine_pkg.normalize_fuzzy_syllable is normalize_fuzzy_syllable
+    assert engine_pkg.normalize_fuzzy_pinyin is normalize_fuzzy_pinyin
+    assert engine_pkg.extract_indoc_high_freq_terms is extract_indoc_high_freq_terms
+
+    assert normalize_fuzzy_syllable("zheng") == "zen"
+    assert normalize_fuzzy_syllable("fang") == "han"
+    assert normalize_fuzzy_pinyin(("zhong", "zi")) == ("zong", "zi")
+    assert normalize_fuzzy_pinyin(("ling", "min")) == ("lin", "min")
+
+    blocks = [
+        make_block(
+            "toc1",
+            "目录项专用词条目录项专用词条............1",
+            source_meta={"is_toc": True},
+            order_index=0,
+        ),
+        make_block(
+            "img1",
+            "",
+            editable=False,
+            source_meta={"has_drawing": True},
+            order_index=1,
+        ),
+        make_block("h1", "（2）电极涂敷及喷砂", block_type="heading", heading_level=3, order_index=2),
+        make_block(
+            "b1",
+            "电极涂敷工艺采用中子灵敏物质涂敷在探测器电极上，涂敷工艺保证探测器稳定。",
+            order_index=3,
+        ),
+    ]
+    terms = extract_indoc_high_freq_terms(blocks, min_freq=2)
+    assert terms.get("涂敷", 0) >= 3
+    assert terms.get("电极", 0) >= 2
+    assert terms.get("探测器", 0) >= 2
+    assert "目录项专用词条" not in terms
+    assert all(freq >= 2 for freq in terms.values())
+
+
+def test_builtin_confusions_expanded_300_plus_and_zero_high_freq_word_collisions():
+    """Review Focus #5 Scenario 4: BUILTIN_CONFUSIONS >= 300 entries, clean & collision-free."""
+    import jieba
+
+    jieba.initialize()
+    freq_map = jieba.dt.FREQ
+
+    assert len(BUILTIN_CONFUSIONS) >= 300
+
+    wrong_seen: set[str] = set()
+    high_freq_collisions: list[tuple[str, str, int]] = []
+    for wrong, canonical, explanation in BUILTIN_CONFUSIONS:
+        assert isinstance(wrong, str) and wrong.strip() == wrong and len(wrong) >= 2
+        assert isinstance(canonical, str) and canonical.strip() == canonical and len(canonical) >= 2
+        assert isinstance(explanation, str) and explanation.strip()
+        assert wrong != canonical
+        assert wrong not in wrong_seen, f"Duplicate wrong_text: {wrong}"
+        wrong_seen.add(wrong)
+
+        jfreq = freq_map.get(wrong) or 0
+        if jfreq >= 200:
+            high_freq_collisions.append((wrong, canonical, jfreq))
+
+    assert high_freq_collisions == [], (
+        f"BUILTIN_CONFUSIONS contains high-frequency legitimate Chinese words: {high_freq_collisions}"
+    )
+
+    # Common legitimate Chinese words must never appear as wrong_text
+    legitimate_words = {
+        "公司", "目前", "检测", "监测", "实验", "试验", "节电", "形式",
+        "反应", "反映", "组织", "网络", "设备", "系统", "方案", "接口", "参数",
+    }
+    assert wrong_seen.isdisjoint(legitimate_words)
+
+
+def test_builtin_confusions_zero_false_positives_on_clean_engineering_prose(tmp_db):
+    """Fix Round 1 regression (Finding 2): zero builtin_confusion hits on clean engineering terms."""
+    checker = LexiconChecker(tmp_db)
+    clean_sentences = [
+        "系统正常排放大气污染物浓度远低于限值，化学反应推动传质并由反应推断动力学规律。",
+        "装置配备稳压气罐、稳压气囊与稳压气室，用于储存稳压气体并监测稳压气罐压力。",
+        "工艺段采用变压气化反应，经导流板形成整流气流，并抑制振荡气流与减速气流脉动。",
+        "光伏阵列由太阳能电池单片及组件构成，外壳满足 IK10 防暴等级与防尘防水要求。",
+        "路线穿越偏坡地形与偏坡路基，控制箱体（含盖）配有含盖板防护并加固原侧墙结构。",
+        "结构设计具备大刚度与大刚性特征，详见法兰图，并在校准侧开展桩基抗拔承载力测试。",
+        "表单填写真实姓名与完整姓名，验证结果通过数字端采集后按指令排队顺序执行规范维护。",
+        "金属工件经打磨顺滑处理并送入电镀模具工序，确保表面质量符合出厂标准。",
+    ]
+    blocks = [make_block(f"eng_{idx}", text, order_index=idx) for idx, text in enumerate(clean_sentences)]
+    issues = checker.check(blocks, "default")
+    builtin_hits = [i for i in issues if i.rule_code == "builtin_confusion"]
+    assert builtin_hits == [], f"Unexpected builtin_confusion false positives: {builtin_hits}"
+    assert issues == [], f"Unexpected issues on clean engineering prose: {issues}"
+
+    # Valid OOV engineering compound '稳压气罐' must remain eligible for in-doc overlay mining
+    index = checker._load_profile_index("default")
+    overlay = checker._build_indoc_overlay(blocks, index)
+    assert "稳压气罐" in overlay.indoc_term_set
+
+
+def test_real_word_homophone_zero_false_positives_on_legitimate_engineering_pairs(tmp_db):
+    """Fix Round 1 regression (Finding 3): engineering exact-homophone pairs produce zero FP."""
+    checker = LexiconChecker(tmp_db)
+
+    # 1. Exact electrode domain scenario: 电机 + 电极 must produce zero false positives
+    electrode_clean = [
+        make_block("h1", "（2）电极涂敷及喷砂", block_type="heading", heading_level=3, order_index=0),
+        make_block(
+            "b1",
+            "电极涂敷设备由步进电机驱动，将中子灵敏物质均匀涂敷在电极表面。",
+            order_index=1,
+        ),
+    ]
+    assert checker.check(electrode_clean, "default") == []
+
+    # 2. All 10 verified engineering homophone pairs co-occurring under cold-start empty DB
+    pair_blocks = [
+        make_block(
+            "p1",
+            "本报告采用表格形式汇总型式试验结果，并通过型式试验验证可靠性。",
+            order_index=0,
+        ),
+        make_block(
+            "p2",
+            "完成系统参数配置后，按工艺单配制校准溶液并复核参数配置清单。",
+            order_index=1,
+        ),
+        make_block(
+            "p3",
+            "平台完成多子系统集成测试，模块类设计遵循标准继承关系，系统集成状态稳定。",
+            order_index=2,
+        ),
+        make_block(
+            "p4",
+            "温度分布均匀性满足要求，改造方案按分步实施计划推进并复核温度分布曲线。",
+            order_index=3,
+        ),
+        make_block(
+            "p5",
+            "核电厂高压区电场分布受屏蔽结构影响，电厂运维人员定期核查电厂安全间距。",
+            order_index=4,
+        ),
+        make_block(
+            "p6",
+            "关键电子元件需核对检定证书原件，确保所有电子元件批次可追溯。",
+            order_index=5,
+        ),
+        make_block(
+            "p7",
+            "在线监测系统连续采集运行数据，并在实验室实现故障再现与在线故障诊断。",
+            order_index=6,
+        ),
+        make_block(
+            "p8",
+            "材料耐火极限与性能基线均达到设计标准，实测耐火极限留有安全裕度。",
+            order_index=7,
+        ),
+        make_block(
+            "p9",
+            "支座受力合理且满足合力平衡条件，结构布置合理并经过复核。",
+            order_index=8,
+        ),
+    ]
+    pair_issues = checker.check(pair_blocks, "default")
+    assert pair_issues == [], f"Unexpected real-word homophone false positives: {pair_issues}"
+
+    # 3. Genuine real-word typo 电极屠夫工艺 -> 涂敷 is STILL accurately detected alongside 步进电机
+    mixed_blocks = [
+        make_block("mh1", "（2）电极涂敷及喷砂", block_type="heading", heading_level=3, order_index=0),
+        make_block(
+            "mb1",
+            "电极屠夫工艺由步进电机驱动完成，将中子灵敏物质均匀涂敷在探测器电极上，涂敷工艺要求严格。",
+            order_index=1,
+        ),
+    ]
+    mixed_issues = checker.check(mixed_blocks, "default")
+    _assert_valid_issues({b.block_id: b.text for b in mixed_blocks}, mixed_issues)
+    assert len(mixed_issues) == 1
+    assert mixed_issues[0].original_text == "屠夫"
+    assert mixed_issues[0].suggested_text == "涂敷"
+    assert mixed_issues[0].rule_code == "lexicon_real_word_homophone"
+
+
+def test_builtin_four_char_typos_not_suppressed_in_extended_compounds_or_overlay(tmp_db):
+    """Fix Round 2 regression: 4-char BUILTIN_CONFUSIONS must never be suppressed by jieba splits
+    in extended compounds and must never pollute the in-doc overlay into inverted suggestions."""
+    checker = LexiconChecker(tmp_db)
+
+    cases = [
+        ("c1", "防暴电气设备需要定期检验。", "防暴电气", "防爆电气"),
+        ("c2", "禁止窜改数据库记录。", "窜改数据", "篡改数据"),
+        ("c3", "采用边沿计算能力提升实时响应。", "边沿计算", "边缘计算"),
+        ("c4", "用户登陆系统管理后台查看日志。", "登陆系统", "登录系统"),
+        ("c5", "登陆界面设计应符合规范要求。", "登陆界面", "登录界面"),
+        ("c6", "统计用户登陆失败率。", "登陆失败", "登录失败"),
+        ("c7", "开展登陆认证工作前需完成配置。", "登陆认证", "登录认证"),
+        ("c8", "系统配制文件系统异常导致启动失败。", "配制文件", "配置文件"),
+        ("c9", "检查配制文件传输通道。", "配制文件", "配置文件"),
+    ]
+    blocks = [make_block(bid, text, order_index=idx) for idx, (bid, text, _, _) in enumerate(cases)]
+    issues = checker.check(blocks, "default")
+    _assert_valid_issues({b.block_id: b.text for b in blocks}, issues)
+
+    by_block = {i.block_id: i for i in issues if i.rule_code == "builtin_confusion"}
+    for bid, _text, expected_orig, expected_sugg in cases:
+        assert bid in by_block, f"Missing builtin_confusion hit for {bid} ({expected_orig})"
+        assert by_block[bid].original_text == expected_orig
+        assert by_block[bid].suggested_text == expected_sugg
+
+    # Repeating '配制文件系统' twice alongside '配置文件系统' must catch both typos and
+    # NEVER mine '配制文件系统' into the in-doc overlay or suggest inverting '配置文件系统'.
+    overlay_blocks = [
+        make_block("o1", "系统初始化时加载配制文件系统并校验完整性。", order_index=0),
+        make_block("o2", "维护人员更新配制文件系统后需重启服务。", order_index=1),
+        make_block("o3", "标准配置文件系统应启用只读保护与备份策略。", order_index=2),
+    ]
+    index = checker._load_profile_index("default")
+    overlay = checker._build_indoc_overlay(overlay_blocks, index)
+    assert "配制文件系统" not in overlay.indoc_term_set
+
+    overlay_issues = checker.check(overlay_blocks, "default")
+    _assert_valid_issues({b.block_id: b.text for b in overlay_blocks}, overlay_issues)
+    builtin_overlay_hits = [i for i in overlay_issues if i.rule_code == "builtin_confusion"]
+    assert [(i.block_id, i.original_text, i.suggested_text) for i in builtin_overlay_hits] == [
+        ("o1", "配制文件", "配置文件"),
+        ("o2", "配制文件", "配置文件"),
+    ]
+    assert [i for i in overlay_issues if i.block_id == "o3"] == []
+
+
+def test_extract_indoc_high_freq_terms_excludes_builtin_typos_from_csc_shield_and_llm_terms(
+    tmp_path,
+):
+    """Final review Finding 2: repeated builtin typos (e.g. 阀值, 部暑, 配制文件系统) must never
+    enter extract_indoc_high_freq_terms, extract_top_doc_terms, or CscChecker's term shield,
+    while valid repeated domain compounds (电极涂敷, 稳压气罐, 完整姓名) remain included."""
+    from app.config import RuntimeConfig
+    from app.engine.csc_checker import CscChecker, CscTokenPrediction
+    from app.engine.lexicon_checker import extract_indoc_high_freq_terms
+    from app.engine.llm_reviewer import extract_top_doc_terms
+
+    blocks = [
+        make_block(
+            "b1",
+            "系统初始化时加载配制文件系统并设定报警阀值，同时完成首轮部暑检查。",
+            order_index=0,
+        ),
+        make_block(
+            "b2",
+            "运维更新配制文件系统后复核报警阀值，确认二次部暑稳定运行。",
+            order_index=1,
+        ),
+        make_block(
+            "b3",
+            "本工艺采用电极涂敷与稳压气罐结构，登记操作员完整姓名后执行电极涂敷检验。",
+            order_index=2,
+        ),
+        make_block(
+            "b4",
+            "验收记录包含稳压气罐压力曲线及复核人完整姓名。",
+            order_index=3,
+        ),
+    ]
+
+    indoc_terms = extract_indoc_high_freq_terms(blocks, min_freq=2)
+    top_doc_terms = extract_top_doc_terms(blocks, limit=30, min_freq=2)
+
+    # Builtin typos & compounds containing active builtin typos must be excluded
+    for forbidden in ("阀值", "部暑", "配制文件系统", "配制文件", "配制", "报警阀"):
+        assert forbidden not in indoc_terms, f"Builtin typo leaked into indoc terms: {forbidden}"
+        assert forbidden not in top_doc_terms, f"Builtin typo leaked into LLM top terms: {forbidden}"
+
+    # Valid engineering compounds (including boundary-crossing 3-char '完整姓' inside '完整姓名') stay included
+    for expected in ("电极涂敷", "稳压气罐", "完整姓名"):
+        assert expected in indoc_terms, f"Valid domain term missing from indoc terms: {expected}"
+        assert expected in top_doc_terms, f"Valid domain term missing from LLM top terms: {expected}"
+
+    # Verify CscChecker does NOT shield repeated '阀值' or '配制文件系统', while shielding '电极涂敷' & '稳压气罐'
+    def _fake_csc_runner(segments: list[str]) -> list[list[CscTokenPrediction]]:
+        out: list[list[CscTokenPrediction]] = []
+        rules = (
+            ("阀值", 0, "阀", "阈"),
+            ("配制文件", 1, "制", "置"),
+            ("电极涂敷", 2, "涂", "屠"),
+            ("稳压气罐", 2, "气", "器"),
+        )
+        for seg in segments:
+            preds: list[CscTokenPrediction] = []
+            for needle, rel_idx, orig_ch, pred_ch in rules:
+                pos = seg.find(needle)
+                if pos != -1:
+                    preds.append(
+                        CscTokenPrediction(
+                            char_index=pos + rel_idx,
+                            orig_char=orig_ch,
+                            pred_char=pred_ch,
+                            pred_prob=0.96,
+                            orig_prob=0.01,
+                        )
+                    )
+            out.append(preds)
+        return out
+
+    csc_checker = CscChecker(RuntimeConfig(data_dir=tmp_path), runner=_fake_csc_runner)
+    csc_issues = csc_checker.check(blocks)
+    csc_pairs = [(i.block_id, i.original_text, i.suggested_text) for i in csc_issues]
+
+    assert ("b1", "阀", "阈") in csc_pairs
+    assert ("b2", "阀", "阈") in csc_pairs
+    assert ("b1", "制", "置") in csc_pairs
+    assert ("b2", "制", "置") in csc_pairs
+    # Valid repeated domain compounds remain shielded in CSC
+    assert not any(i.block_id in {"b3", "b4"} for i in csc_issues)
+
+
+# ---------------------------------------------------------------------------
+# v1.1.1 Task 1: A+B dual-channel in-doc overlay, fragment pruning & guards
+# ---------------------------------------------------------------------------
+
+
+def test_indoc_ab_dual_channel_zero_cross_word_fp_and_preserves_tufu_and_oov(tmp_db):
+    """Task 1 & Review Focus #1: zero cross-word FPs across all 15 现状A(1).docx patterns,
+    while catching real-word homophone (屠夫->涂敷 0.90), 2-char OOV homophone (涂夫->涂敷),
+    and 3+ char OOV domain compound homophone (堆用叹测器->堆用探测器 0.82)."""
+    blocks = [
+        # Seed high-frequency in-doc target terms (clean, repeated >= 2 times)
+        make_block(
+            "seed1",
+            (
+                "本厂区设置卫生室与更衣室，并在车间旁配置卫生间。"
+                "各岗位需熟知应急预案，事故应急响应流程应制定清晰。"
+                "生产运行状态平稳，中间工序易于控制，作业环境监测湿球温度并定期校准仪器设备。"
+                "该试剂易溶于水，项目开展职业卫生检测与职业健康检查。"
+            ),
+            order_index=0,
+        ),
+        make_block(
+            "seed2",
+            (
+                "复核卫生室、更衣室及卫生间通风情况，修订应急预案并落实应急措施，"
+                "相关制度应制定完善。保障生产运行可靠，中间环节易于排查，"
+                "记录湿球温度和仪器设备台账。该物质溶于水后性质稳定，持续实施职业卫生检测与职业健康检查。"
+            ),
+            order_index=1,
+        ),
+        make_block(
+            "seed3",
+            (
+                "车间完成堆用探测器装配、堆用探测器性能测试与堆用探测器灵敏度标定，"
+                "所有堆用探测器均按工艺规程检验合格。"
+            ),
+            order_index=2,
+        ),
+        # 15 realistic clean sentences from 现状A(1).docx that previously triggered false positives
+        make_block("clean1", "为建设单位职业卫生实施监督管理提供科学依据。", order_index=3),
+        make_block("clean2", "调查原辅材料年用量、总体布局、生产工艺与设备布局及人员配备。", order_index=4),
+        make_block("clean3", "评价方案中简述了本次评价项目任务的由来与工作程序。", order_index=5),
+        make_block("clean4", "该化学物质微溶于水，易溶于氨水，在空气中燃烧呈蓝色火焰。", order_index=6),
+        make_block("clean5", "在地市或县级人民政府职业卫生监督部门进行职业病危害项目申报。", order_index=7),
+        make_block("clean6", "用人单位应继续加强职业病防护设施的维护检修工作。", order_index=8),
+        make_block("clean7", "厂房内生产车间洁净区工艺要求温度为18至28度，相对湿度受控。", order_index=9),
+        make_block("clean8", "采用真空排气设备对探测器充装工作气体并检验密封性。", order_index=10),
+        make_block("clean9", "检测单位在分公司正常运行状态下进行现场采样及检测。", order_index=11),
+        make_block("clean10", "装架工艺是按照产品结构图纸将清洗后的部件组装成形。", order_index=12),
+        make_block("clean11", "浓硫酸具有强烈吸水性能和氧化作用，与水猛烈结合放出大量热。", order_index=13),
+        make_block("clean12", "职业健康检查应当由取得《医疗机构执业许可证》的机构承担。", order_index=14),
+        make_block("clean13", "急性中毒重者可引起神志丧失甚至死亡，应立即撤离现场。", order_index=15),
+        make_block("clean14", "由各相关部门负责职业卫生监测、职业卫生培训与档案管理。", order_index=16),
+        make_block("clean15", "分公司还应制订年度安全生产应急演练计划并组织落实。", order_index=17),
+        # True typo #1: real-word homophone (dual evidence -> conf == 0.90)
+        make_block(
+            "h_tufu",
+            "（2）电极涂敷及喷砂",
+            block_type="heading",
+            heading_level=3,
+            order_index=18,
+        ),
+        make_block(
+            "typo_real_word",
+            "电极屠夫工艺目的是将中子灵敏物质均匀涂敷在探测器电极上，涂敷工艺直接决定探测器稳定性。",
+            order_index=19,
+        ),
+        # True typo #2: 2-char OOV homophone (Review Focus #1: 涂夫 -> 涂敷 via Track B context gate)
+        make_block(
+            "typo_oov_2char",
+            "试制阶段对电极涂夫工艺参数进行了复核，确保灵敏物质涂敷均匀。",
+            order_index=20,
+        ),
+        # True typo #3: 3+ char OOV domain compound homophone (zero-cut Track A -> conf == 0.82)
+        make_block(
+            "typo_oov_compound",
+            "出厂检验发现单台堆用叹测器信号漂移超标，需重新调试。",
+            order_index=21,
+        ),
+    ]
+
+    issues = LexiconChecker(tmp_db).check(blocks, "default")
+    blocks_by_id = {b.block_id: b.text for b in blocks}
+    _assert_valid_issues(blocks_by_id, issues)
+
+    # Zero false positives across all seed & 15 clean sentences
+    clean_ids = {f"seed{i}" for i in range(1, 4)} | {f"clean{i}" for i in range(1, 16)}
+    clean_fps = [i for i in issues if i.block_id in clean_ids]
+    assert clean_fps == [], f"Unexpected false positives on clean sentences: {clean_fps}"
+
+    by_block = {i.block_id: i for i in issues}
+
+    # 1. 电极屠夫工艺 -> 涂敷 (lexicon_real_word_homophone, conf == 0.90)
+    assert "typo_real_word" in by_block
+    hit1 = by_block["typo_real_word"]
+    assert hit1.original_text == "屠夫"
+    assert hit1.suggested_text == "涂敷"
+    assert hit1.rule_code == "lexicon_real_word_homophone"
+    assert hit1.confidence == pytest.approx(0.90)
+
+    # 2. 电极涂夫工艺 -> 涂敷 (2-char OOV via Track B context gate)
+    assert "typo_oov_2char" in by_block
+    hit2 = by_block["typo_oov_2char"]
+    assert hit2.original_text == "涂夫"
+    assert hit2.suggested_text == "涂敷"
+    assert hit2.rule_code == "lexicon_real_word_homophone"
+    assert hit2.confidence >= 0.86
+
+    # 3. 堆用叹测器 -> 堆用探测器 (Track A zero-cut OOV, lexicon_indoc_homophone, conf == 0.82)
+    assert "typo_oov_compound" in by_block
+    hit3 = by_block["typo_oov_compound"]
+    assert hit3.original_text == "堆用叹测器"
+    assert hit3.suggested_text == "堆用探测器"
+    assert hit3.rule_code == "lexicon_indoc_homophone"
+    assert hit3.confidence == pytest.approx(0.82)
+
+
+def test_db_lexicon_k3_boundary_cut_and_particle_guard(tmp_db):
+    """DB k=3 boundary cut (>= 200) and standalone boundary particle guard eliminate
+    评价主->评价组 and 与评价->预评价 while preserving genuine 3-char DB typos."""
+    repo = CorpusRepository(tmp_db)
+    repo.upsert_term(term="预评价", term_type="manual_standard", frequency=15, tag_id="global")
+    repo.upsert_term(term="评价组", term_type="manual_standard", frequency=15, tag_id="global")
+
+    checker = LexiconChecker(tmp_db)
+    clean_blocks = [
+        make_block("c1", "本项目检测与评价依据国家相关卫生标准执行。", order_index=0),
+        make_block("c2", "本次评价主要依据现场调查与检测结果开展。", order_index=1),
+    ]
+    clean_issues = checker.check(clean_blocks, "default")
+    assert clean_issues == [], f"Unexpected DB k=3 false positives: {clean_issues}"
+
+    typo_blocks = [
+        make_block("t1", "建设单位委托机构开展玉评价工作。", order_index=0),
+        make_block("t2", "现场核查由项目平价组组织实施。", order_index=1),
+    ]
+    typo_issues = checker.check(typo_blocks, "default")
+    _assert_valid_issues({b.block_id: b.text for b in typo_blocks}, typo_issues)
+    fixes = {(i.original_text, i.suggested_text) for i in typo_issues}
+    assert ("玉评价", "预评价") in fixes
+    assert ("平价组", "评价组") in fixes
+
+
+def test_legitimate_homophone_diff_protects_compounds():
+    """Compound minimal-diff homophone guard protects legitimate pairs inside longer terms."""
+    from app.engine.lexicon_checker import _is_legitimate_homophone_diff
+
+    assert _is_legitimate_homophone_diff("职业卫生监测", "职业卫生检测") is True
+    assert _is_legitimate_homophone_diff("危害因素监测", "危害因素检测") is True
+    assert _is_legitimate_homophone_diff("应制订", "应制定") is True
+    assert _is_legitimate_homophone_diff("执业", "职业") is True
+    assert _is_legitimate_homophone_diff("神志", "甚至") is True
+    assert _is_legitimate_homophone_diff("资质", "制止") is True
+    assert _is_legitimate_homophone_diff("预案", "原案") is True
+    assert _is_legitimate_homophone_diff("现场", "现状") is True
+    assert _is_legitimate_homophone_diff("电极屠夫", "电极涂敷") is False
+    assert _is_legitimate_homophone_diff("堆用叹测器", "堆用探测器") is False
+
+
+def test_prune_subsumed_fragments_removes_truncated_ngrams():
+    """_prune_subsumed_fragments and extract_indoc_high_freq_terms keep full compounds
+    and discard truncated fragments like 害因素/球温度/器设备/衣室."""
+    from app.engine.lexicon_checker import (
+        _get_jieba_freq,
+        _prune_subsumed_fragments,
+        extract_indoc_high_freq_terms,
+    )
+
+    freq_map = _get_jieba_freq()
+    pruned = _prune_subsumed_fragments(
+        {
+            "危害因素": 97,
+            "有害因素": 27,
+            "害因素": 124,
+            "湿球温度": 6,
+            "球温度": 6,
+            "仪器设备": 5,
+            "器设备": 5,
+            "更衣室": 4,
+            "存衣室": 5,
+            "衣室": 10,
+            "生产运行": 4,
+            "产运行": 4,
+            "溶于水": 8,
+            "于水": 8,
+            "涂敷": 10,
+            "电极涂敷": 10,
+        },
+        freq_map,
+    )
+    for kept in ("危害因素", "有害因素", "湿球温度", "仪器设备", "更衣室", "生产运行", "溶于水", "涂敷"):
+        assert kept in pruned, f"Expected full term {kept} to be retained"
+    for dropped in ("害因素", "球温度", "器设备", "衣室", "产运行", "于水"):
+        assert dropped not in pruned, f"Expected fragment {dropped} to be pruned"
+
+    blocks = [
+        make_block(
+            f"b{idx}",
+            (
+                f"第{idx}节对职业病危害因素进行识别，记录湿球温度并核查仪器设备台账，"
+                "员工进入更衣室更换防护服后开展作业。"
+            ),
+            order_index=idx,
+        )
+        for idx in range(4)
+    ]
+    terms = extract_indoc_high_freq_terms(blocks, min_freq=2)
+    for expected in ("危害因素", "湿球温度", "仪器设备", "更衣室"):
+        assert expected in terms, f"Expected full term {expected} in indoc high-freq terms"
+    for frag in ("害因素", "球温度", "器设备", "衣室"):
+        assert frag not in terms, f"Truncated fragment {frag} leaked into indoc high-freq terms"
+
+
+def test_track_b_single_evidence_high_freq_guard_and_track_a_fuzzy_conf(tmp_db):
+    """Verify Track B single-evidence guard on high-freq real words & 2-char OOV isolation,
+    collocation-only & echo-only 2-char OOV recall, and Track A fuzzy pinyin conf == 0.80."""
+    blocks = [
+        make_block(
+            "b1",
+            "车间配置堆用探测器并校验堆用探测器精度，人员佩戴防化靴开展化学品防护作业。"
+            "电极涂敷工序和涂敷工艺参数由气液分离系统监控，现场事件记录完整。",
+            order_index=0,
+        ),
+        make_block(
+            "b2",
+            "现场定期维护堆用探测器，防化靴存放于专用化学品防护柜内。"
+            "核查电极涂敷质量与涂敷工艺指标，复核气液分离效率及异常事件台账。",
+            order_index=1,
+        ),
+        # 2-char OOV '化靴' inside 3-char OOV '防化靴' with same-paragraph '化学' echo -> 0 FP
+        make_block(
+            "b3",
+            "作业人员穿戴耐酸碱防化靴，防范现场化学灼伤风险。",
+            order_index=2,
+        ),
+        # Isolated 2-char OOV without collocation or echo -> 0 FP
+        make_block(
+            "b4",
+            "外部报告提及某涂幅样例。",
+            order_index=3,
+        ),
+        # High-freq real words (实践/企业 freq >= 100) NOT in _LEGITIMATE_HOMOPHONE_PAIRS,
+        # echo-only without collocation -> 0 FP
+        make_block(
+            "b4_highfreq",
+            "该企业结合工程实践总结气液分离经验，并归档年度异常事件分析报告。",
+            order_index=4,
+        ),
+        # 2-char OOV with collocation-only (no echo in paragraph or heading) -> caught at 0.86
+        make_block(
+            "b4_oov_colloc",
+            "试制阶段发现电极涂夫工艺厚度略微偏薄。",
+            order_index=5,
+        ),
+        # 2-char OOV with echo-only (bounded by intact words/particles, not slicing 3-char OOV) -> caught at 0.86
+        make_block(
+            "b4_oov_echo",
+            "作业人员将灵敏物质涂符在样品表面，随后复测涂敷层附着力。",
+            order_index=6,
+        ),
+        # Track A 3+ char OOV fuzzy pinyin (前后鼻音 tan/tang): 堆用堂测器 -> 堆用探测器 (0.80)
+        make_block(
+            "b5",
+            "测试记录显示堆用堂测器响应延迟偏大。",
+            order_index=7,
+        ),
+    ]
+
+    issues = LexiconChecker(tmp_db).check(blocks, "default")
+    blocks_by_id = {b.block_id: b.text for b in blocks}
+    _assert_valid_issues(blocks_by_id, issues)
+
+    assert [i for i in issues if i.block_id in {"b1", "b2", "b3", "b4", "b4_highfreq"}] == []
+
+    colloc_hits = [i for i in issues if i.block_id == "b4_oov_colloc"]
+    assert len(colloc_hits) == 1
+    assert (colloc_hits[0].original_text, colloc_hits[0].suggested_text) == ("涂夫", "涂敷")
+    assert colloc_hits[0].rule_code == "lexicon_real_word_homophone"
+    assert colloc_hits[0].confidence == pytest.approx(0.86)
+
+    echo_hits = [i for i in issues if i.block_id == "b4_oov_echo"]
+    assert len(echo_hits) == 1
+    assert (echo_hits[0].original_text, echo_hits[0].suggested_text) == ("涂符", "涂敷")
+    assert echo_hits[0].rule_code == "lexicon_real_word_homophone"
+    assert echo_hits[0].confidence == pytest.approx(0.86)
+
+    b5_hits = [i for i in issues if i.block_id == "b5"]
+    assert len(b5_hits) == 1
+    assert b5_hits[0].original_text == "堆用堂测器"
+    assert b5_hits[0].suggested_text == "堆用探测器"
+    assert b5_hits[0].rule_code == "lexicon_indoc_fuzzy_pinyin"
+    assert b5_hits[0].confidence == pytest.approx(0.80)
+
+
