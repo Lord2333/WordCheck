@@ -175,7 +175,7 @@ function Ensure-CscModelReady {
         Invoke-Checked -FilePath $exportPy -Arguments @(
             "-m", "pip", "install",
             "--index-url", "https://download.pytorch.org/whl/cpu",
-            "torch"
+            "torch>=2.5,<2.9"
         )
         $exportDeps = @(
             "onnxruntime>=1.18,<2",

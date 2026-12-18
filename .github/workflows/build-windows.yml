@@ -174,7 +174,7 @@ jobs:
           build/venv-csc-export/bin/python -m pip install --upgrade pip wheel
           build/venv-csc-export/bin/python -m pip install \
             --index-url https://download.pytorch.org/whl/cpu \
-            torch
+            "torch>=2.5,<2.9"
           build/venv-csc-export/bin/python -m pip install \
             "onnxruntime>=1.18,<2" \
             "tokenizers>=0.19" \
