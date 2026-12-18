@@ -203,6 +203,10 @@ jobs:
   package-windows:
     name: Package Windows x64 (${{ matrix.edition }})
     runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     needs:
       - verify-and-build-frontend
       - prepare-csc-model

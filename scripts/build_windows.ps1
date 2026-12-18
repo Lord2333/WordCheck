@@ -55,6 +55,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PackagingDir = Join-Path $RepoRoot "packaging\windows"
@@ -205,6 +208,43 @@ function Ensure-CscModelReady {
     Write-Host "[OK] CSC ONNX model verified: $TargetModelDir" -ForegroundColor Green
 }
 
+function Invoke-SmokeTestExe {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$ExpectedDataDir,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [int]$TimeoutSec = 90
+    )
+
+    $tempFatal = Join-Path ([System.IO.Path]::GetTempPath()) "wordcheck_fatal.log"
+    if (Test-Path $tempFatal) {
+        Remove-Item -Path $tempFatal -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host ">>> Smoke testing ($Label): $ExePath $($Arguments -join ' ')" -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $Arguments -PassThru
+    $exited = $proc.WaitForExit($TimeoutSec * 1000)
+
+    $smokeLog = Join-Path $ExpectedDataDir "logs\wordcheck.log"
+    $fatalLog = Join-Path $ExpectedDataDir "logs\fatal.log"
+    foreach ($logFile in @($smokeLog, $fatalLog, $tempFatal)) {
+        if (Test-Path $logFile) {
+            Write-Host "--- Log ($Label): $logFile ---" -ForegroundColor DarkGray
+            Get-Content -Path $logFile -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+            Write-Host "-------------------------------------" -ForegroundColor DarkGray
+        }
+    }
+
+    if (-not $exited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        throw "Smoke test ($Label) timed out after ${TimeoutSec}s!"
+    }
+    if ($proc.ExitCode -ne 0) {
+        throw "Smoke test ($Label) failed with exit code $($proc.ExitCode)"
+    }
+}
+
 function Build-Edition {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("standard", "full-csc")][string]$Ed,
@@ -280,19 +320,14 @@ function Build-Edition {
             "--data-dir", $smokeDataDir,
             "--port", "18080",
             "--expect-frontend",
+            "--no-expect-portable",
             $cscExpectFlag
         )
-        Write-Host ">>> Smoke testing frozen executable: $exePath $($smokeArgs -join ' ')" -ForegroundColor Cyan
-        $proc = Start-Process -FilePath $exePath -ArgumentList $smokeArgs -Wait -PassThru
-        $smokeLog = Join-Path $smokeDataDir "logs\wordcheck.log"
-        if (Test-Path $smokeLog) {
-            Write-Host "--- Smoke test log ($Ed) ---" -ForegroundColor DarkGray
-            Get-Content -Path $smokeLog -Encoding UTF8 | ForEach-Object { Write-Host $_ }
-            Write-Host "----------------------------" -ForegroundColor DarkGray
-        }
-        if ($proc.ExitCode -ne 0) {
-            throw "Frozen executable smoke test failed for edition '$Ed' with exit code $($proc.ExitCode)"
-        }
+        Invoke-SmokeTestExe `
+            -ExePath $exePath `
+            -Arguments $smokeArgs `
+            -ExpectedDataDir $smokeDataDir `
+            -Label "$Ed-installed"
         Write-Host "[OK] Frozen executable smoke test passed for [$Ed]" -ForegroundColor Green
         Remove-Item -Path $smokeDataDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -396,18 +431,12 @@ function Build-Edition {
                 "--expect-portable",
                 $cscExpectFlag
             )
-            Write-Host ">>> Smoke testing portable executable: $portableExe $($portableSmokeArgs -join ' ')" -ForegroundColor Cyan
-            $pProc = Start-Process -FilePath $portableExe -ArgumentList $portableSmokeArgs -Wait -PassThru
             $pDataDir = Join-Path $portableDir "data"
-            $pSmokeLog = Join-Path $pDataDir "logs\wordcheck.log"
-            if (Test-Path $pSmokeLog) {
-                Write-Host "--- Portable smoke test log ($Ed) ---" -ForegroundColor DarkGray
-                Get-Content -Path $pSmokeLog -Encoding UTF8 | ForEach-Object { Write-Host $_ }
-                Write-Host "-------------------------------------" -ForegroundColor DarkGray
-            }
-            if ($pProc.ExitCode -ne 0) {
-                throw "Portable executable smoke test failed for edition '$Ed' with exit code $($pProc.ExitCode)"
-            }
+            Invoke-SmokeTestExe `
+                -ExePath $portableExe `
+                -Arguments $portableSmokeArgs `
+                -ExpectedDataDir $pDataDir `
+                -Label "$Ed-portable"
             if (-not (Test-Path -Path (Join-Path $pDataDir "workbench.db") -PathType Leaf)) {
                 throw "Portable smoke test did not create expected database in executable root: $pDataDir\workbench.db"
             }
